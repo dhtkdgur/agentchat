@@ -1849,6 +1849,36 @@ class TestDebate(Base):
         self.assertIn("새로운 질문", text)
         self.assertNotIn("예산은?", text.split("## 사용자에게 물을 것")[-1])
 
+    def test_conclusion_uses_final_draft_questions(self):
+        st = self.run_to_vote()
+        dr = st["drafter"]
+        self.post(dr, "합의안\n## 사용자에게 물을 것\n- 정리된 질문 하나\n- 정리된 질문 둘\n## 남은 이견\n- 없음")
+        st = ac.active_debate(self.d)
+        for n in self.A:
+            if n != dr:
+                self.post(n, "좋음\n## 사용자에게 물을 것\n- 다른 말로 쓴 같은 질문", vote="agree")
+        st = ac.load_debate(self.d, st["id"])
+        text = open(st["conclusion"], encoding="utf-8").read()
+        head = text.split("## 사용자에게 물을 것 (최종 합의안에서 정리)")[1].split("<details>")[0]
+        self.assertIn("정리된 질문 하나", head)
+        self.assertNotIn("다른 말로 쓴 같은 질문", head)
+        self.assertIn("<details>", text)
+        human = [m for m in ac.read_messages(self.d) if m.get("to") == "human" and m.get("moderator")]
+        self.assertIn("정리된 질문 둘", human[-1]["body"])
+        self.assertNotIn("다른 말로 쓴 같은 질문", human[-1]["body"])
+
+    def test_conclusion_falls_back_without_draft_questions(self):
+        st = self.run_to_vote()
+        dr = st["drafter"]
+        self.post(dr, "합의안 본문만 있음")
+        for n in self.A:
+            if n != dr:
+                self.post(n, "좋음\n## 사용자에게 물을 것\n- 남은 질문", vote="agree")
+        st = ac.load_debate(self.d, ac.list_debates(self.d)[-1]["id"])
+        text = open(st["conclusion"], encoding="utf-8").read()
+        self.assertIn("아직 답을 못 받은 것", text)
+        self.assertIn("남은 질문", text)
+
     def test_too_short_post_is_rejected_with_hint(self):
         ac.DEBATE_POST_MIN = 80
         self.open()

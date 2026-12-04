@@ -3016,7 +3016,7 @@ def finish_debate(d, st, reason):
                                                     (", " + st["models"][a]) if st.get("models", {}).get(a) else "")
                                        for a in st["agents"]),
              "- 정리 담당(차수별): %s" % ", ".join("%s차 %s" % (int(k) + 1, v) for k, v in sorted(st.get("drafters", {}).items())), ""]
-    final = None
+    final, final_qs = None, []
     for r in range(rev, -1, -1):
         p = post_path(d, st, "draft%d" % r, drafter_of(st, r))
         if os.path.exists(p):
@@ -3024,7 +3024,9 @@ def finish_debate(d, st, reason):
             break
     if final:
         with open(final, "r", encoding="utf-8") as f:
-            lines += ["## 최종 합의안 (%s)" % os.path.basename(final), "", f.read().strip(), ""]
+            ftext = f.read().strip()
+        final_qs = extract_questions(ftext)
+        lines += ["## 최종 합의안 (%s)" % os.path.basename(final), "", ftext, ""]
     votes = st.get("posts", {}).get("vote%d" % rev, {})
     if votes:
         lines += ["## 마지막 표결", ""]
@@ -3037,7 +3039,13 @@ def finish_debate(d, st, reason):
             lines.append("- %s: %s — %s" % (a, VOTES.get(v.get("vote"), v.get("vote")), vb))
         lines.append("")
     oq = open_questions(st)
-    if oq:
+    if final_qs:
+        # 정리 담당이 합의안에 모은 질문이 우선. 토론 중 질문은 원문 참고로 접어 둔다.
+        lines += ["## 사용자에게 물을 것 (최종 합의안에서 정리)", ""] + ["- %s" % q for q in final_qs] + [""]
+        if oq:
+            lines += ["<details><summary>참고: 토론 중 나온 질문 원문 %d개 (위 목록에 정리됨)</summary>" % len(oq), ""] + \
+                     ["- %s: %s" % (q["from"], q["q"]) for q in oq] + ["", "</details>", ""]
+    elif oq:
         lines += ["## 사용자에게 물을 것 (아직 답을 못 받은 것)", ""] + ["- %s: %s" % (q["from"], q["q"]) for q in oq] + [""]
     lines += ["## 기록", "", "제출 파일: %s" % debate_dir(d, st["id"])]
     out = os.path.join(debate_dir(d, st["id"]), "결론.md")
@@ -3045,7 +3053,11 @@ def finish_debate(d, st, reason):
     st["conclusion"] = out
     save_debate(d, st)
     summary = "토론 #%d「%s」이 끝났습니다(%s).\n결론 파일: %s" % (st["id"], st["title"], reason, out)
-    if oq:
+    if final_qs:
+        summary += "\n\n사용자에게 물을 것(최종 합의안에서 정리):\n" + "\n".join("- %s" % q for q in final_qs)
+        if oq:
+            summary += "\n(토론 중 나온 질문 원문 %d개는 결론 파일에 참고로 있습니다.)" % len(oq)
+    elif oq:
         summary += "\n\n사용자에게 물을 것(아직 답을 못 받은 것):\n" + "\n".join("- %s: %s" % (q["from"], q["q"]) for q in oq)
     mod_send(d, HUMAN, st, summary[:MAX_BODY])
     for a in st["agents"]:
