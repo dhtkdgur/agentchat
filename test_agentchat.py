@@ -707,7 +707,7 @@ class TestUI(Base):
         ac.register_project(self.root)
         self.launched = []
         self._orig = (ac.launch_terminal, ac.pick_folder)
-        ac.launch_terminal = lambda folder, kind, name: (self.launched.append((folder, kind, name)) or (True, "열었습니다."))
+        ac.launch_terminal = lambda folder, kind, name, model=None: (self.launched.append((folder, kind, name)) or (True, "열었습니다."))
         ac.pick_folder = lambda: (os.path.join(self.tmp.name, "picked"), "")
         self.srv = ac.make_ui_server(0)
         self.port = self.srv.server_address[1]
@@ -1651,6 +1651,218 @@ class TestDashboardServer(Base):
         for key, value in details.items():
             self.assertEqual(state['agents']['coder'][key], value)
         self.assertTrue(state['agents']['coder']['approval'])
+
+
+class TestModel(Base):
+    def test_add_with_model_and_launch_argv(self):
+        code, out = ac.cmd_add(self.d, "op", "claude", None, "achat", model="claude-opus-5-5")
+        self.assertEqual(code, ac.EXIT_OK, out)
+        self.assertEqual(ac.agent_model(self.d, "op"), "claude-opus-5-5")
+        self.assertEqual(ac.launch_argv("claude", "claude-opus-5-5"), ["claude", "--model", "claude-opus-5-5"])
+        self.assertEqual(ac.launch_argv("codex", "gpt-6.2-sol"), ["codex", "-m", "gpt-6.2-sol"])
+        self.assertEqual(ac.launch_argv("agy", "gemini-4-neon-high"), ["agy", "--model", "gemini-4-neon-high"])
+        self.assertEqual(ac.launch_argv("agy", None), ["agy"])
+
+    def test_bad_model_rejected_everywhere(self):
+        code, _ = ac.cmd_add(self.d, "x", "claude", None, "achat", model="opus & del *")
+        self.assertEqual(code, ac.EXIT_ERR)
+        self.assertNotIn("x", ac.load_roster(self.d))
+        self.assertEqual(ac.launch_argv("claude", "a b"), ["claude"])
+
+    def test_model_command_set_and_reset(self):
+        ac.cmd_add(self.d, "g", "agy", None, "achat")
+        self.assertIn("기본", ac.cmd_model(self.d, "g")[1])
+        self.assertEqual(ac.cmd_model(self.d, "g", "gemini-4-neon-high")[0], ac.EXIT_OK)
+        self.assertEqual(ac.agent_model(self.d, "g"), "gemini-4-neon-high")
+        self.assertEqual(ac.cmd_model(self.d, "g", "default")[0], ac.EXIT_OK)
+        self.assertIsNone(ac.agent_model(self.d, "g"))
+        self.assertEqual(ac.cmd_model(self.d, "nobody", "x")[0], ac.EXIT_ERR)
+
+    def test_wt_args_carry_model(self):
+        args = ac.wt_args([("op", "C:\\p", ["claude", "--model", "claude-opus-5-5"])])
+        self.assertEqual(args[-4:], ["/k", "claude", "--model", "claude-opus-5-5"])
+
+
+class TestDebate(Base):
+    A = ["cl", "gp", "ge"]
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTCHAT_NO_WAKE"] = "1"
+        for n, k, m in (("cl", "claude", "claude-opus-5-5"), ("gp", "codex", "gpt-6.2-sol"), ("ge", "agy", "gemini-4-neon-high")):
+            self.assertEqual(ac.cmd_add(self.d, n, k, None, "achat", model=m)[0], ac.EXIT_OK)
+            time.sleep(0.01)
+
+    def open(self, **kw):
+        code, out = ac.cmd_debate_open(self.d, "재구축", agents=self.A, brief="설명", **kw)
+        self.assertEqual(code, ac.EXIT_OK, out)
+        return ac.active_debate(self.d)
+
+    def inbox(self, n):
+        return ac.cmd_inbox(self.d, n)[1]
+
+    def post(self, n, body, vote=None, ok=True):
+        code, out = ac.cmd_debate_post(self.d, n, body, vote)
+        if ok:
+            self.assertEqual(code, ac.EXIT_OK, out)
+        return code, out
+
+    def test_reserved_moderator_name(self):
+        self.assertEqual(ac.cmd_send(self.d, "moderator", "cl", "t", "x")[0], ac.EXIT_ERR)
+        self.assertEqual(ac.cmd_send(self.d, "cl", "moderator", "t", "x")[0], ac.EXIT_ERR)
+        self.assertEqual(ac.cmd_add(self.d, "moderator", "claude", None, "achat")[0], ac.EXIT_ERR)
+
+    def test_open_needs_two_registered_and_one_at_a_time(self):
+        self.assertEqual(ac.cmd_debate_open(self.d, "x", agents=["cl"])[0], ac.EXIT_ERR)
+        self.assertEqual(ac.cmd_debate_open(self.d, "x", agents=["cl", "nobody"])[0], ac.EXIT_ERR)
+        self.open()
+        self.assertEqual(ac.cmd_debate_open(self.d, "y", agents=self.A)[0], ac.EXIT_ERR)
+
+    def test_everyone_gets_the_same_round1_brief(self):
+        st = self.open()
+        bodies = []
+        for n in self.A:
+            out = self.inbox(n)
+            self.assertIn("1라운드", out)
+            self.assertIn("토론장 진행자", out)
+            self.assertIn("파일 수정·생성", out)
+            bodies.append(out.split("--- end ---")[0].split("---\n", 1)[1])
+        self.assertEqual(len(set(bodies)), 1)
+        self.assertEqual(st["models"]["gp"], "gpt-6.2-sol")
+
+    def test_round_posts_stay_hidden_until_everyone_posted(self):
+        st = self.open()
+        self.post("cl", "클로드 의견")
+        self.assertFalse(os.path.exists(ac.post_path(self.d, st, "opinion", "cl")))
+        self.assertTrue(os.path.exists(ac.pending_post_path(self.d, st, "opinion", "cl")))
+        self.assertNotIn("클로드 의견", ac.cmd_log(self.d, 0)[1])
+        self.assertEqual(self.inbox("gp").count("클로드 의견"), 0)
+        self.post("gp", "지피티 의견")
+        self.post("ge", "제미나이 의견")
+        for n in self.A:
+            self.assertTrue(os.path.exists(ac.post_path(self.d, ac.active_debate(self.d), "opinion", n)))
+        self.assertEqual(ac.active_debate(self.d)["phase"], "critique")
+        out = self.inbox("gp")
+        self.assertIn("2라운드", out)
+        self.assertIn("opinion-cl.md", out)
+        self.assertIn("opinion-ge.md", out)
+        self.assertNotIn("opinion-gp.md", out)
+
+    def test_wrong_turn_and_vote_rules(self):
+        self.open()
+        self.assertEqual(self.post("cl", "x", vote="agree", ok=False)[0], ac.EXIT_ERR)
+        self.assertEqual(self.post("cl", "x" * (ac.DEBATE_POST_MAX + 1), ok=False)[0], ac.EXIT_ERR)
+        self.assertEqual(ac.cmd_debate_post(self.d, "outsider", "x")[0], ac.EXIT_ERR)
+
+    def run_to_vote(self):
+        st = self.open()
+        for n in self.A:
+            self.post(n, "의견 " + n)
+        for n in self.A:
+            self.post(n, "비판 " + n)
+        st = ac.active_debate(self.d)
+        self.assertEqual(st["phase"], "draft")
+        return st
+
+    def test_full_debate_with_revision_and_rotating_drafter(self):
+        st = self.run_to_vote()
+        d0 = st["drafter"]
+        others = [a for a in self.A if a != d0]
+        self.assertEqual(self.post(others[0], "끼어들기", ok=False)[0], ac.EXIT_ERR)
+        self.post(d0, "## 합의안\n- A 로 간다")
+        st = ac.active_debate(self.d)
+        self.assertEqual(st["phase"], "vote")
+        self.assertEqual(self.post(others[0], "표결 빠짐", ok=False)[0], ac.EXIT_ERR)
+        self.post(others[0], "좋다", vote="agree")
+        self.post(others[1], "B 도 넣자", vote="revise")
+        st = ac.active_debate(self.d)
+        self.assertEqual((st["phase"], st["revision"]), ("draft", 1))
+        d1 = st["drafter"]
+        self.assertNotEqual(d1, d0)
+        self.assertIn("합의안 수정", self.inbox(d1))
+        self.post(d1, "## 합의안\n- A 와 B")
+        for a in self.A:
+            if a != d1:
+                self.post(a, "동의", vote="agree")
+        self.assertIsNone(ac.active_debate(self.d))
+        st = ac.list_debates(self.d)[-1]
+        self.assertEqual(st["end_reason"], "전원 동의")
+        text = read_text(st["conclusion"])
+        self.assertIn("A 와 B", text)
+        self.assertIn("2차 %s" % d1, text)
+        self.assertIn("토론 #1", self.inbox("cl"))
+
+    def test_revision_limit_ends_with_dissent(self):
+        self.run_to_vote()
+        for _ in range(ac.DEBATE_MAX_REVISIONS + 1):
+            st = ac.active_debate(self.d)
+            self.post(st["drafter"], "## 합의안\n- 안")
+            for a in self.A:
+                if a != st["drafter"]:
+                    self.post(a, "반대 근거", vote="object")
+        st = ac.list_debates(self.d)[-1]
+        self.assertEqual(st["phase"], "done")
+        self.assertIn("이견", st["end_reason"])
+        self.assertIn("반대 근거", read_text(st["conclusion"]))
+
+    def test_blocking_question_pauses_until_human_answers(self):
+        st = self.open()
+        self.post("cl", "의견\n## 사용자에게 물을 것\n- [막힘] 예산은?\n- 참고로 궁금한 것")
+        self.post("gp", "의견")
+        self.post("ge", "의견")
+        st = ac.active_debate(self.d)
+        self.assertTrue(st["waiting_user"])
+        self.assertEqual(st["phase"], "opinion")
+        self.assertEqual(len(st["questions"]), 2)
+        human = [m for m in ac.read_messages(self.d) if m.get("to") == "human" and m.get("moderator")]
+        self.assertIn("예산은?", human[-1]["body"])
+        self.assertEqual(self.post("cl", "더", ok=False)[0], ac.EXIT_ERR)
+        for n in self.A:
+            ac.cmd_send(self.d, "human", n, st["topic"], "예산은 0원", human=True)
+        st = ac.active_debate(self.d)
+        self.assertEqual(st["phase"], "critique")
+        out = self.inbox("ge")
+        self.assertIn("예산은 0원", out)
+        self.assertEqual(out.count("- 예산은 0원"), 1)
+
+    def test_human_note_reaches_next_round(self):
+        st = self.open()
+        ac.cmd_send(self.d, "human", "cl", st["topic"], "비용을 꼭 따져", human=True)
+        for n in self.A:
+            self.post(n, "의견")
+        self.assertIn("비용을 꼭 따져", self.inbox("gp"))
+
+    def test_close_writes_conclusion(self):
+        self.open()
+        code, out = ac.cmd_debate_close(self.d)
+        self.assertEqual(code, ac.EXIT_OK, out)
+        self.assertIsNone(ac.active_debate(self.d))
+        self.assertTrue(os.path.exists(ac.list_debates(self.d)[-1]["conclusion"]))
+
+    def test_debate_posts_do_not_use_topic_caps(self):
+        os.environ["AGENTCHAT_TOPIC_CAP"] = "1"
+        st = self.open()
+        for n in self.A:
+            self.post(n, "의견")
+        self.assertEqual(ac.topic_count(ac.read_messages(self.d), st["topic"]), 0)
+
+    def test_cli_post_and_human_only_open(self):
+        os.environ["AGENTCHAT_AGENT"] = "cl"
+        code, out = ac.run(["--dir", self.d, "debate", "open", "x"])
+        self.assertEqual(code, ac.EXIT_ERR)
+        self.open()
+        code, out = ac.run(["--dir", self.d, "debate", "post", "의견", "하나"])
+        self.assertEqual(code, ac.EXIT_OK, out)
+        self.assertIn("기다리는 참가자", out)
+        code, out = ac.run(["--dir", self.d, "debate", "status"])
+        self.assertIn("gp", out)
+
+    def test_ui_state_shows_debate_and_models(self):
+        self.open()
+        s = ac.ui_state(self.d)
+        self.assertEqual(s["debate"]["phase"], "opinion")
+        self.assertEqual(s["agents"]["gp"]["model"], "gpt-6.2-sol")
+        self.assertNotIn("moderator", s["agents"])
 
 
 if __name__ == "__main__":

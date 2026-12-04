@@ -303,7 +303,7 @@ def topic_count(msgs, topic):
             continue
         if m.get("type") == "reset":
             count = 0
-        elif m.get("type", "msg") == "msg" and not m.get("human"):
+        elif m.get("type", "msg") == "msg" and not m.get("human") and not m.get("debate"):
             count += 1
     return count
 
@@ -317,7 +317,7 @@ def topic_counts(msgs):
             counts[t] = 0
         elif m.get("type", "msg") == "msg" and t:
             counts.setdefault(t, 0)
-            if not m.get("human"):
+            if not m.get("human") and not m.get("debate"):
                 counts[t] += 1
     return counts
 
@@ -348,7 +348,9 @@ def reply_hint(agent, last):
 def render_messages(msgs, agent, limit=HOOK_MAX_CHARS):
     """(텍스트, 실제로 보여 준 마지막 id) 를 돌려준다."""
     heads = []
-    if any(not m.get("human") for m in msgs):
+    if any(m.get("moderator") for m in msgs):
+        heads.append(MOD_HEAD)
+    if any(not m.get("human") and not m.get("moderator") for m in msgs):
         heads.append(HEAD)
     if any(m.get("human") for m in msgs):
         heads.append(HUMAN_HEAD)
@@ -357,7 +359,8 @@ def render_messages(msgs, agent, limit=HOOK_MAX_CHARS):
     used = len(head)
     shown = []
     for m in msgs:
-        who = "human (사용자가 UI에서 보냄)" if m.get("human") else m.get("from")
+        who = "human (사용자가 UI에서 보냄)" if m.get("human") else (
+            "moderator (토론장 진행자)" if m.get("moderator") else m.get("from"))
         block = "\n--- from %s | topic: %s | #%s ---\n%s\n--- end ---" % (
             who, m.get("topic"), m.get("id"), m.get("body", ""))
         if shown and used + len(block) > limit:
@@ -368,7 +371,8 @@ def render_messages(msgs, agent, limit=HOOK_MAX_CHARS):
     rest = len(msgs) - len(shown)
     if rest:
         parts.append("\n(메시지 %d개가 더 있습니다. 다음 확인 때 이어서 전달됩니다.)" % rest)
-    parts.append("\n" + reply_hint(agent, shown[-1]))
+    if not shown[-1].get("moderator"):
+        parts.append("\n" + reply_hint(agent, shown[-1]))
     return "\n".join(parts), shown[-1]["id"]
 
 
@@ -388,6 +392,8 @@ def cmd_send(d, sender, to, topic, body, human=False):
         sender = HUMAN
     elif sender == HUMAN:
         return EXIT_ERR, "`human` 은 사용자가 UI에서 보낼 때만 쓰는 이름입니다."
+    elif sender == MODERATOR or to == MODERATOR:
+        return EXIT_ERR, "`moderator` 는 토론장 진행자 전용 이름입니다. 토론 제출은 debate post 로 하세요."
     if not NAME_RE.match(sender or "") or not NAME_RE.match(to or ""):
         return EXIT_ERR, "에이전트 이름은 영소문자, 숫자, -, _ 만 쓸 수 있습니다(최대 32자). 전체 전송(*)은 지원하지 않습니다."
     if sender == to:
@@ -402,7 +408,7 @@ def cmd_send(d, sender, to, topic, body, human=False):
         msgs = read_messages(d)
         now = time.time()
         recent = [m for m in msgs if m.get("from") == sender and now - m.get("t", 0) < 3600
-                  and m.get("type", "msg") == "msg"]
+                  and m.get("type", "msg") == "msg" and not m.get("debate")]
         if not human and len(recent) >= hourly_cap():
             return EXIT_CAP, "시간당 전송 상한(%d개)에 도달했습니다. 사용자에게 알리세요." % hourly_cap()
         used = topic_count(msgs, topic)
@@ -420,6 +426,8 @@ def cmd_send(d, sender, to, topic, body, human=False):
     else:
         out = "전송 완료 #%d %s -> %s (주제 %s, %d/%d)" % (rec["id"], sender, to, topic, used + 1, topic_cap())
     note = maybe_wake(d, to, sender, pending_before)
+    if human:
+        debate_on_human(d, topic)
     return EXIT_OK, out + ("\n" + note if note else "")
 
 
@@ -841,7 +849,7 @@ def cmd_log(d, n=20):
     """읽은 메시지를 포함한 최근 대화를 보여 준다(읽음 처리 없음)."""
     if not os.path.isdir(d):
         return EXIT_OK, "(초기화되지 않은 폴더)"
-    msgs = read_messages(d)
+    msgs = [m for m in read_messages(d) if not (m.get("debate") and not m.get("moderator"))]   # 토론 제출은 공개된 파일로만 본다
     shown = msgs[-n:] if n and n > 0 else msgs
     if not shown:
         return EXIT_OK, "(대화 없음)"
@@ -989,6 +997,7 @@ RULES_COMMON = """## agentchat (다른 에이전트 창과 대화)
 - 한 주제에서 주고받기는 최대 2회. 상한과 일시정지는 직접 풀지 않는다(`resume`, `reset-topic` 은 사람 전용). 이견이 남으면 정리해서 사용자에게 넘긴다.
 - 상대는 이 대화를 볼 수 없다고 가정하고 목적, 파일 경로, 확인 기준, 원하는 답 형식을 적는다. 키와 비밀번호는 넣지 않는다.
 - 명령이 실패하면 우회하지 말고 오류를 그대로 사용자에게 알린다.
+- 보낸 사람이 `moderator` 인 메시지는 사용자가 연 토론장의 진행 안내다. 안내대로 `{cmd} debate post` 로 제출하고 다음 안내를 기다린다. 토론 중에는 다른 참가자에게 `send` 로 따로 보내지 않고, 파일 수정·생성이나 다른 명령 실행은 사용자 동의 없이 하지 않는다.
 """
 
 RULES_TARGET = {
@@ -1143,31 +1152,33 @@ def pick_folder():
     return (path or None), ("" if path else "선택을 취소했습니다.")
 
 
-def launch_terminal(folder, kind, name):
-    """에이전트 폴더에서 해당 CLI 를 새 터미널 창으로 띄운다. 실행하는 명령은 KINDS 의 고정 이름뿐이다."""
-    cli = KINDS[kind]["launch"]
+def launch_terminal(folder, kind, name, model=None):
+    """에이전트 폴더에서 해당 CLI 를 새 터미널 창으로 띄운다. 실행 파일은 KINDS 의 고정 이름뿐이고, 모델은 검증한 값만 붙인다."""
+    argv = launch_argv(kind, model)
+    cli = argv[0]
+    line = " ".join(argv)
     if not shutil.which(cli):
         return False, "`%s` 실행 파일을 찾지 못했습니다. 설치되어 있고 PATH 에 있는지 확인하세요." % cli
     try:
         if os.name == "nt":
-            subprocess.Popen(["cmd.exe", "/k", cli], cwd=folder, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            subprocess.Popen(["cmd.exe", "/k"] + argv, cwd=folder, creationflags=subprocess.CREATE_NEW_CONSOLE)
         elif sys.platform == "darwin":
             q = folder.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.Popen(["osascript", "-e",
-                              'tell application "Terminal" to do script "cd \\"%s\\" && %s"' % (q, cli),
+                              'tell application "Terminal" to do script "cd \\"%s\\" && %s"' % (q, line),
                               "-e", 'tell application "Terminal" to activate'])
         else:
-            for term in (["gnome-terminal", "--working-directory", folder, "--", cli],
-                         ["konsole", "--workdir", folder, "-e", cli],
-                         ["x-terminal-emulator", "-e", cli], ["xterm", "-e", cli]):
+            for term in (["gnome-terminal", "--working-directory", folder, "--"] + argv,
+                         ["konsole", "--workdir", folder, "-e"] + argv,
+                         ["x-terminal-emulator", "-e"] + argv, ["xterm", "-e"] + argv):
                 if shutil.which(term[0]):
                     subprocess.Popen(term, cwd=folder)
                     break
             else:
-                return False, "터미널 프로그램을 찾지 못했습니다. 직접 `cd %s` 후 `%s` 를 실행하세요." % (folder, cli)
+                return False, "터미널 프로그램을 찾지 못했습니다. 직접 `cd %s` 후 `%s` 를 실행하세요." % (folder, line)
     except OSError as e:
         return False, "창을 열지 못했습니다: %s" % e
-    return True, "%s 창을 열었습니다." % name
+    return True, "%s 창을 열었습니다%s." % (name, (" (모델 %s)" % model) if len(argv) > 1 else "")
 
 
 WT_MAX_PANES = 6                  # 한 창에 나란히 둘 칸 수 상한(더 많으면 너무 좁아서 창을 따로 연다)
@@ -1185,7 +1196,7 @@ def wt_args(panes):
             args += ["new-tab"]
         else:
             args += [";", "split-pane", "-V", "--size", "%.3f" % ((n - i) / (n - i + 1.0))]
-        args += ["--title", name, "--suppressApplicationTitle", "-d", folder, "cmd.exe", "/k", cli]
+        args += ["--title", name, "--suppressApplicationTitle", "-d", folder, "cmd.exe", "/k"] + (cli if isinstance(cli, list) else [cli])
     return args
 
 
@@ -1204,7 +1215,7 @@ def launch_all(d, names=None):
         elif not shutil.which(cli):
             skipped.append("%s(`%s` 없음)" % (n, cli))
         else:
-            panes.append((n, fp, cli))
+            panes.append((n, fp, launch_argv(kind, agent_model(d, n))))
             kinds[n] = kind
     note = (" 열지 못함: %s" % ", ".join(skipped)) if skipped else ""
     if not panes:
@@ -1217,7 +1228,7 @@ def launch_all(d, names=None):
                 len(panes), ", ".join(p[0] for p in panes), note)
         except OSError:
             pass
-    opened = [n for n, fp, _ in panes if launch_terminal(fp, kinds[n], n)[0]]
+    opened = [n for n, fp, _ in panes if launch_terminal(fp, kinds[n], n, agent_model(d, n))[0]]
     why = "Windows Terminal(wt)이 없어" if os.name == "nt" and not wt else "한 창에 담을 수 없어"
     return bool(opened), "%s 창을 따로 열었습니다: %s.%s" % (why, ", ".join(opened) or "없음", note)
 
@@ -1469,12 +1480,17 @@ input.q{margin-left:auto;width:100%;max-width:300px;font-size:13px;border:1px so
       <div id="addbox" class="panel" hidden>
         <input id="aname" class="txt" placeholder="이름 (영문 소문자)" autocomplete="off">
         <select id="akind" class="sel"></select>
+        <input id="amodel" class="txt" list="amodels" placeholder="모델 (비우면 기본)" autocomplete="off"><datalist id="amodels"></datalist>
         <label class="msgline"><input id="aopen" type="checkbox" checked> 추가 후 창 열기</label>
         <div class="row"><button id="aok" class="chip go">추가</button><button id="acancel" class="chip">닫기</button></div>
         <div id="amsg" class="msgline"></div>
       </div>
       <div id="agents"></div>
       <div id="noagents" class="msgline" style="margin:4px"></div>
+    </div>
+    <div class="sec" id="debatesec" hidden>
+      <div class="sech">토론장</div>
+      <div id="debatebox" class="panel"></div>
     </div>
     <div class="sec">
       <div class="sech">주제</div>
@@ -1505,6 +1521,7 @@ input.q{margin-left:auto;width:100%;max-width:300px;font-size:13px;border:1px so
 "use strict";
 const TOKEN="__TOKEN__";
 const KINDS=__KINDS__;
+const MODELS=__MODELS__;
 const MAXB=__MAXBODY__;
 const COLORS={claude:"#d97757",codex:"#10a37f",gemini:"#4285f4",agy:"#4285f4",human:"#8a8780"};
 const FALLBACK=["#b45fd1","#d1a31f","#2aa7c9","#d1456b","#6a8f2a"];
@@ -1772,6 +1789,17 @@ function agentCard(name){
     const r=await post("/api/agent/remove",{p:S.proj,name});note(r.message,!r.ok);S.to.delete(name);if(S.agent===name)S.agent=null;saveTo();poll()};
   acts.append(ob,xb);sub.append(lab,acts);root.append(dot,nm,bwrap,sub);
   return {root,dot,badge,apBadge,lab,acts}}
+function renderDebate(db){
+  const sec=$("debatesec"),box=$("debatebox");
+  if(!db){sec.hidden=true;return}
+  sec.hidden=false;box.textContent="";
+  box.append(el("div","msgline","#"+db.id+" "+db.title));
+  box.append(el("div","msgline",db.phase_label+(db.revision?" (수정 "+db.revision+")":"")+" · 정리 담당 "+db.drafter));
+  box.append(el("div","msgline","참가: "+db.agents.map(a=>a+(db.models&&db.models[a]?"("+db.models[a]+")":"")).join(", ")));
+  if(db.phase!=="done")box.append(el("div","msgline",db.waiting_user?"내 답을 기다리는 중: 주제 #"+db.topic+" 로 보내면 재개":"기다리는 참가자: "+(db.pending.join(", ")||"없음")));
+  else box.append(el("div","msgline","끝. 결론: "+(db.conclusion||"")));
+  if(db.questions&&db.questions.length){const q=el("div","msgline","질문 "+db.questions.length+"개");q.title=db.questions.map(x=>x.from+": "+x.q).join("\n");box.append(q)}
+  const t=el("button","chip","이 토론만 보기");t.onclick=()=>setTopic(db.topic);box.append(t)}
 function renderAgents(a){
   S.agents=a;const box=$("agents"),names=Object.keys(a).sort(),cap=S.limits.hourly_cap;
   for(const n of Object.keys(AC))if(!a[n]){AC[n].root.remove();delete AC[n]}
@@ -1784,7 +1812,7 @@ function renderAgents(a){
     const pa=v.pending_approvals||0;
     c.apBadge.hidden=pa<=0;c.apBadge.textContent="승인 "+pa;
     const actText=relTime(v.last_active);
-    c.lab.textContent=(v.label||"종류 모름")+" · "+actText+(pa>0?" · 승인 "+pa:"")+(h!==undefined?" · 시간당 "+h+"/"+cap:"");
+    c.lab.textContent=(v.label||"종류 모름")+(v.model?" ("+v.model+")":"")+" · "+actText+(pa>0?" · 승인 "+pa:"")+(h!==undefined?" · 시간당 "+h+"/"+cap:"");
     c.root.classList.toggle("hot",h!==undefined&&cap>0&&h>=cap);
     c.root.classList.toggle("on",S.agent===name);
     c.acts.hidden=!v.openable;
@@ -1864,7 +1892,7 @@ async function poll(){
     S.limits=j.limits;S.paused=j.paused;
     renderApprovals(j.approvals||[]);
     if(!S.toLoaded){S.toLoaded=true;loadTo()}
-    renderAgents(j.agents);renderPause();
+    renderAgents(j.agents);renderPause();renderDebate(j.debate);
     const fresh=j.messages.filter(m=>!S.ids.has(m.id));
     for(const m of fresh){S.ids.add(m.id);S.msgs.push(m);if(m.id>S.after)S.after=m.id}
     if(S.first){S.first=false;renderAll()}
@@ -1900,12 +1928,14 @@ $("padd").onclick=async()=>{
   else{m.className="msgline err";m.textContent=r.message}};
 $("ppath").onkeydown=e=>{if(e.key==="Enter")$("padd").click()};
 for(const k of Object.keys(KINDS)){const o=el("option","",KINDS[k]);o.value=k;$("akind").append(o)}
+function fillModels(){const dl=$("amodels");dl.textContent="";for(const m of (MODELS[$("akind").value]||[])){const o=el("option","");o.value=m;dl.append(o)}}
+fillModels();
 $("addbtn").onclick=()=>{const b=$("addbox");b.hidden=!b.hidden;$("aname").value=suggestName($("akind").value);$("amsg").textContent="";if(!b.hidden)$("aname").focus()};
-$("akind").onchange=()=>{$("aname").value=suggestName($("akind").value)};
+$("akind").onchange=()=>{$("aname").value=suggestName($("akind").value);$("amodel").value="";fillModels()};
 $("acancel").onclick=()=>{$("addbox").hidden=true};
 $("aok").onclick=async()=>{
   const name=$("aname").value.trim(),m=$("amsg");m.className="msgline";m.textContent="추가하는 중…";$("aok").disabled=true;
-  const r=await post("/api/agent/add",{p:S.proj,name,kind:$("akind").value,open:$("aopen").checked});
+  const r=await post("/api/agent/add",{p:S.proj,name,kind:$("akind").value,model:$("amodel").value.trim(),open:$("aopen").checked});
   $("aok").disabled=false;m.className="msgline"+(r.ok?"":" err");m.textContent=r.message||"";
   if(r.ok){setTimeout(()=>{$("addbox").hidden=true},2500);poll()}};
 $("aname").onkeydown=e=>{if(e.key==="Enter")$("aok").click()};
@@ -1953,6 +1983,7 @@ def ui_state(d, after=0):
             if fn.endswith(".json"):
                 names.add(fn[:-5])
     names.discard(HUMAN)
+    names.discard(MODERATOR)
     names.difference_update(load_removed(d))
     names = {n for n in names if NAME_RE.fullmatch(n)}
     activity = agent_activity(d, msgs, approvals, names=names)
@@ -1964,7 +1995,8 @@ def ui_state(d, after=0):
             k = kind_of(d, n)
             agents[n] = {"unread": len(unread_for(real, n, load_cursor(d, n))), "kind": k,
                          "label": KINDS[k]["label"] if k else "", "openable": n in roster,
-                         "approval": isinstance(roster.get(n), dict) and roster[n].get("approval") is True}
+                         "approval": isinstance(roster.get(n), dict) and roster[n].get("approval") is True,
+                         "model": agent_model(d, n)}
             agents[n].update(activity.get(n, {}))
             hourly[n] = len([m for m in real if m.get("from") == n and now - m.get("t", 0) < 3600])
     topics = {}
@@ -1974,6 +2006,7 @@ def ui_state(d, after=0):
     return {"dir": d, "paused": os.path.exists(paused_path(d)),
             "last_id": max([m.get("id", 0) for m in msgs] + [0]),
             "agents": agents, "messages": new, "approvals": approvals,
+            "debate": (lambda ds: debate_summary(ds[-1]) if ds else None)(list_debates(d)),
             "limits": {"topics": topics, "hourly": hourly, "hourly_cap": hourly_cap()}}
 
 
@@ -2031,7 +2064,8 @@ class UIHandler(BaseHTTPRequestHandler):
         if u.path == "/":
             page = UI_HTML.replace("__TOKEN__", self.server.token).replace(
                 "__KINDS__", json.dumps({k: v["label"] for k, v in KINDS.items()}, ensure_ascii=False)).replace(
-                "__MAXBODY__", str(MAX_BODY))
+                "__MAXBODY__", str(MAX_BODY)).replace(
+                "__MODELS__", json.dumps(MODEL_EXAMPLES, ensure_ascii=False))
             return self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
         if u.path == "/api/projects":
             ps = load_projects()
@@ -2138,7 +2172,7 @@ class UIHandler(BaseHTTPRequestHandler):
             if not d:
                 return self._json(404, {"ok": False, "message": "등록되지 않은 프로젝트입니다."})
             name = str(data.get("name") or "")
-            code, out = cmd_add(d, name, str(data.get("kind") or ""))
+            code, out = cmd_add(d, name, str(data.get("kind") or ""), model=str(data.get("model") or "").strip() or None)
             res = {"ok": code == EXIT_OK, "message": out.split("\n")[0] if code == EXIT_OK else out}
             if code == EXIT_OK and data.get("open") is True:
                 res["message"] += " " + ui_open(d, name)[1]
@@ -2219,7 +2253,7 @@ def ui_open(d, name):
     fp, kind = agent_folder(d, name)
     if not fp:
         return False, "등록된 에이전트가 아니거나 폴더가 없습니다: %s" % name
-    return launch_terminal(fp, kind, name)
+    return launch_terminal(fp, kind, name, agent_model(d, name))
 
 
 def ui_project_add(path):
@@ -2316,7 +2350,7 @@ KIND_ALIAS = {"gemini": "agy"}
 LEGACY_KIND = {"claude": "claude", "codex": "codex", "gemini": "agy"}   # 등록부가 없던 시절의 이름 규칙
 BLOCK_START = "<!-- agentchat:start -->"
 BLOCK_END = "<!-- agentchat:end -->"
-RULE_CMDS = ["send", "inbox", "log", "wait", "status", "who"]
+RULE_CMDS = ["send", "inbox", "log", "wait", "status", "who", "debate"]
 
 
 def roster_path(d):
@@ -2444,20 +2478,23 @@ NEXT_STEPS = {
 }
 
 
-def cmd_add(d, name, kind, folder=None, cmd=None, approval=False):
-    code, out = add_agent(d, name, kind, folder, cmd)
+def cmd_add(d, name, kind, folder=None, cmd=None, approval=False, model=None):
+    code, out = add_agent(d, name, kind, folder, cmd, model)
     if code != EXIT_OK or not approval:
         return code, out
     acode, aout = cmd_approval(d, name, True)
     return (EXIT_OK if acode == EXIT_OK else EXIT_ERR), out + "\n" + aout
 
 
-def add_agent(d, name, kind, folder=None, cmd=None):
+def add_agent(d, name, kind, folder=None, cmd=None, model=None):
     if not os.path.isdir(d):
         return EXIT_ERR, "초기화되지 않은 폴더입니다. 먼저 init 하세요."
     name = (name or "").strip()
-    if not NAME_RE.match(name) or name == HUMAN:
-        return EXIT_ERR, "이름은 영문 소문자·숫자·_- 1~32자여야 하고 `human` 은 쓸 수 없습니다: %r" % name
+    if not NAME_RE.match(name) or name in (HUMAN, MODERATOR):
+        return EXIT_ERR, "이름은 영문 소문자·숫자·_- 1~32자여야 하고 `human`, `moderator` 는 쓸 수 없습니다: %r" % name
+    model = (model or "").strip() or None
+    if model and not MODEL_RE.match(model):
+        return EXIT_ERR, "모델 이름은 영문·숫자·._:- 만 쓸 수 있습니다: %r" % model
     kind = KIND_ALIAS.get(kind, kind)
     if kind not in KINDS:
         return EXIT_ERR, "종류는 %s 중 하나여야 합니다." % ", ".join(sorted(KINDS))
@@ -2519,9 +2556,11 @@ def add_agent(d, name, kind, folder=None, cmd=None):
             return EXIT_ERR, "파일을 쓰지 못했습니다: %s" % e
         rel = os.path.relpath(fp, root).replace("\\", "/")
         agents[name] = {"kind": kind, "dir": rel, "added": time.time()}
+        if model:
+            agents[name]["model"] = model
         save_roster(d, agents)
-    return EXIT_OK, "추가했습니다: %s (%s)\n폴더: %s\n%s\n다음: %s" % (
-        name, KINDS[kind]["label"], fp, "\n".join(notes), NEXT_STEPS[kind])
+    return EXIT_OK, "추가했습니다: %s (%s%s)\n폴더: %s\n%s\n다음: %s" % (
+        name, KINDS[kind]["label"], (", 모델 " + model) if model else "", fp, "\n".join(notes), NEXT_STEPS[kind])
 
 
 def strip_block(path):
@@ -2597,6 +2636,16 @@ def cmd_refresh_rules(d, cmd=None):
         _, rules = cmd_print_rules(KINDS[kind]["rules"], name, None, cmd)
         write_block(os.path.join(fp, KINDS[kind]["file"]), rules)
         lines.append("%s: %s 갱신" % (name, KINDS[kind]["file"]))
+        if kind == "codex":
+            rp = os.path.join(fp, ".codex", "rules", "agentchat.rules")
+            try:
+                with open(rp, "r", encoding="utf-8") as f:
+                    generated = f.read().startswith("# agentchat 명령은")
+            except OSError:
+                generated = False
+            if generated:   # 이 도구가 만든 파일만 고친다(사용자가 손댄 규칙은 그대로)
+                atomic_write(rp, codex_rules_text(cmd))
+                lines.append("%s: .codex/rules/agentchat.rules 갱신(debate 허용)" % name)
     return EXIT_OK, "\n".join(lines)
 
 
@@ -2611,6 +2660,7 @@ def cmd_who(d):
             if NAME_RE.match(str(m.get(k))):
                 names.add(str(m.get(k)))
     names.discard(HUMAN)
+    names.discard(MODERATOR)
     names.difference_update(load_removed(d))
     if not names:
         return EXIT_OK, "등록된 에이전트가 없습니다. `add <이름> --kind claude|codex|agy` 로 추가하세요."
@@ -2624,6 +2674,548 @@ def cmd_who(d):
             extra = "세션 등록됨" if load_agent(d, n).get("session_id") else "세션 미등록(그 창에서 한 번 입력 필요)"
         rows.append((n, KINDS[k]["label"] if k else "?", rec.get("dir", "-"), "안 읽음 %d" % unread, extra))
     return EXIT_OK, "\n".join("  ".join(str(x) for x in r if x != "") for r in rows)
+
+
+# ---------- 모델 지정 ----------
+
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+MODEL_FLAG = {"claude": "--model", "codex": "-m", "agy": "--model"}
+MODEL_EXAMPLES = {
+    "claude": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+    "codex": ["gpt-6.2-sol", "gpt-6.1-terra"],
+    "agy": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
+}
+
+
+def agent_model(d, name):
+    rec = load_roster(d).get(name)
+    m = rec.get("model") if isinstance(rec, dict) else None
+    return m if isinstance(m, str) and MODEL_RE.match(m) else None
+
+
+def launch_argv(kind, model=None):
+    """창에서 실행할 명령. 실행 파일은 KINDS 의 고정 이름이고 모델은 MODEL_RE 를 통과한 값만 붙인다."""
+    argv = [KINDS[kind]["launch"]]
+    if model and MODEL_RE.match(model):
+        argv += [MODEL_FLAG[kind], model]
+    return argv
+
+
+def cmd_model(d, name, model=None):
+    with locked(d):
+        agents = load_roster(d)
+        rec = agents.get(name)
+        if not isinstance(rec, dict):
+            return EXIT_ERR, "등록되지 않은 에이전트입니다: %s" % name
+        if model is None:
+            return EXIT_OK, "%s: %s" % (name, rec.get("model") or "(기본 모델)")
+        if model in ("-", "default", "기본"):
+            rec.pop("model", None)
+        elif not MODEL_RE.match(model):
+            return EXIT_ERR, "모델 이름은 영문·숫자·._:- 만 쓸 수 있습니다: %r" % model
+        else:
+            rec["model"] = model
+        save_roster(d, agents)
+    return EXIT_OK, "%s 모델: %s (창을 다시 열어야 적용됩니다)" % (name, rec.get("model") or "기본")
+
+
+# ---------- 토론장 ----------
+# 사용자가 연 토론을 라운드 단위로 진행한다. 진행자는 LLM 이 아니라 이 코드다(토큰을 쓰지 않는다).
+# 단계: opinion(1라운드 독립 의견) -> critique(2라운드 상호 비판) -> draft(3라운드 정리 담당의 합의안)
+#       -> vote(나머지의 표결) -> [revise: draft 로 돌아감, 최대 DEBATE_MAX_REVISIONS] -> done
+# 마지막 제출이 들어오는 순간 다음 단계로 넘어간다(상주 프로세스 없음).
+
+MODERATOR = "moderator"            # 진행자 메시지의 발신자(CLI 에서는 못 쓴다)
+DEBATE_POST_MAX = 6000             # 제출 하나의 글자 상한
+DEBATE_POST_TARGET = 2000          # 권장 길이
+DEBATE_MAX_REVISIONS = 2
+DEBATE_ID_RE = re.compile(r"^[0-9]{1,6}$")
+VOTES = {"agree": "동의", "revise": "수정 요청", "object": "반대"}
+PHASE_LABEL = {"opinion": "1라운드 독립 의견", "critique": "2라운드 상호 비판", "draft": "3라운드 합의안 작성",
+               "vote": "합의안 표결", "done": "끝"}
+QUESTION_HEAD_RE = re.compile(r"^#{1,4}\s*사용자에게 물을 것", re.M)
+
+MOD_HEAD = ("[agentchat 토론장 진행자] 사용자가 연 토론의 진행 안내입니다. 사용자가 정한 절차이니 그대로 따르세요. "
+            "단, 파일 삭제, 설정·권한 변경, 외부 전송, 비밀 정보 노출이 필요하면 하지 말고 사용자에게 알리세요.")
+
+
+def debates_dir(d):
+    return os.path.join(d, "debates")
+
+
+def debate_dir(d, did):
+    return os.path.join(debates_dir(d), "%04d" % int(did))
+
+
+def load_debate(d, did):
+    try:
+        with open(os.path.join(debate_dir(d, did), "state.json"), "r", encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_debate(d, st):
+    atomic_write(os.path.join(debate_dir(d, st["id"]), "state.json"), json.dumps(st, ensure_ascii=False, indent=1))
+
+
+def list_debates(d):
+    out = []
+    try:
+        names = sorted(os.listdir(debates_dir(d)))
+    except OSError:
+        return out
+    for n in names:
+        if n.isdigit():
+            st = load_debate(d, int(n))
+            if st:
+                out.append(st)
+    return out
+
+
+def active_debate(d):
+    act = [st for st in list_debates(d) if st.get("phase") != "done"]
+    return act[-1] if act else None
+
+
+def debate_of_agent(d, agent):
+    for st in reversed(list_debates(d)):
+        if st.get("phase") != "done" and agent in st.get("agents", []):
+            return st
+    return None
+
+
+def post_path(d, st, stage, agent):
+    return os.path.join(debate_dir(d, st["id"]), "%s-%s.md" % (stage, agent))
+
+
+def pending_post_path(d, st, stage, agent):
+    """단계가 끝나기 전 제출을 두는 곳. 모두 낼 때까지 다른 참가자에게 공개하지 않는다."""
+    return os.path.join(debate_dir(d, st["id"]), ".pending", "%s-%s.md" % (stage, agent))
+
+
+def publish_stage(d, st, stage):
+    """단계가 끝나면 그 단계의 제출을 한꺼번에 공개 위치로 옮긴다."""
+    for a in st.get("posts", {}).get(stage, {}):
+        src = pending_post_path(d, st, stage, a)
+        if os.path.exists(src):
+            os.replace(src, post_path(d, st, stage, a))
+
+
+def stage_key(st):
+    """지금 받는 제출의 저장 이름(라운드·수정 차수 포함)."""
+    ph = st["phase"]
+    if ph in ("draft", "vote"):
+        return "%s%d" % (ph, st.get("revision", 0))
+    return ph
+
+
+def set_drafter(st):
+    """수정 차수마다 정리 담당을 돌린다(한 참가자가 합의안을 계속 쥐지 않게)."""
+    rev = st.get("revision", 0)
+    base = st["agents"].index(st.get("first_drafter", st["drafter"]))
+    st["drafter"] = st["agents"][(base + rev) % len(st["agents"])]
+    st.setdefault("drafters", {})[str(rev)] = st["drafter"]
+
+
+def drafter_of(st, rev):
+    return st.get("drafters", {}).get(str(rev), st["drafter"])
+
+
+def expected_posters(st):
+    ph = st["phase"]
+    if ph in ("opinion", "critique"):
+        return list(st["agents"])
+    if ph == "draft":
+        return [st["drafter"]]
+    if ph == "vote":
+        return [a for a in st["agents"] if a != st["drafter"]]
+    return []
+
+
+def pending_posters(st):
+    got = st.get("posts", {}).get(stage_key(st), {})
+    return [a for a in expected_posters(st) if a not in got]
+
+
+def extract_questions(body):
+    m = QUESTION_HEAD_RE.search(body)
+    if not m:
+        return []
+    out = []
+    for line in body[m.end():].splitlines():
+        if re.match(r"^#{1,4}\s", line):
+            break
+        m2 = re.match(r"^\s*(?:[-*]|\d+[.)])\s+(.*\S)", line)
+        if m2:
+            out.append(m2.group(1).strip())
+    return out
+
+
+def mod_send(d, to, st, body):
+    """진행자 메시지. 상한을 세지 않고, 받는 쪽이 Codex 면 깨운다."""
+    if not NAME_RE.match(to or ""):
+        return
+    body = sanitize(body).strip()
+    with locked(d):
+        msgs = read_messages(d)
+        pending_before = len(unread_for(msgs, to, load_cursor(d, to))) if to != HUMAN else 0
+        rec = {"id": next_id(msgs), "t": time.time(), "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+               "from": MODERATOR, "to": to, "topic": st["topic"], "type": "msg", "body": body,
+               "moderator": True, "debate": st["id"]}
+        append_record(d, rec)
+    if to != HUMAN:
+        maybe_wake(d, to, MODERATOR, pending_before)
+
+
+def human_notes_since(d, st):
+    """지난 단계 전환 뒤 사용자가 이 토론 주제로 보낸 메시지(받는 사람이 여럿이면 한 번만)."""
+    seen, out = set(), []
+    for m in read_messages(d):
+        if m.get("human") and m.get("topic") == st["topic"] and m.get("id", 0) > st.get("mark", 0):
+            key = (m.get("body"), int(m.get("t", 0)))
+            if key not in seen:
+                seen.add(key)
+                out.append(m.get("body", ""))
+    return out
+
+
+def debate_rules(st, cmd):
+    return (
+        "\n규칙:\n"
+        "- 이번 단계 제출은 `{cmd} debate post \"내용\"` 한 번이다. 길면 원고를 `{drafts}` 폴더에만 써서 `{cmd} debate post --file <그 파일>` 로 낸다.\n"
+        "- 길이는 약 {target}자 안(상한 {cap}자). 새 근거가 없으면 짧게 쓴다.\n"
+        "- 주장마다 근거 수준을 붙인다: [문서] 공식 문서·원문, [실측] 직접 확인·재현, [추측].\n"
+        "- 사용자에게 물을 것이 있으면 맨 끝 `## 사용자에게 물을 것` 아래 `- ` 목록으로 쓴다. 답을 들어야만 진행할 수 있는 질문은 앞에 `[막힘]`을 붙인다. 진행자가 모아 한 번에 묻는다.\n"
+        "- 다른 참가자에게 `send`로 따로 보내지 않는다. 의견은 debate post 로만 낸다.\n"
+        "- 모든 참가자는 동등하다. 진행자는 코드이고, 같은 자료·같은 안내·같은 길이 상한을 받는다. 다수결이 아니라 근거로 정한다.\n"
+        "- 권한: 토론 중에는 자료 읽기와 이 도구의 debate post·wait·inbox 만 쓴다. 위 원고 폴더 말고는 파일 수정·생성을 하지 않고, 다른 명령도 실행하지 않는다. "
+        "필요하면 제안으로 쓰고 `## 사용자에게 물을 것`에 동의 요청으로 남긴다.\n"
+        "- 제출한 뒤에는 `{cmd} wait --timeout 600` 을 백그라운드로 실행해 다음 안내를 기다린다(Codex 는 진행자가 깨운다).\n"
+    ).format(cmd=cmd, target=DEBATE_POST_TARGET, cap=DEBATE_POST_MAX, drafts=st.get("drafts_dir", "(토론 폴더)/drafts"))
+
+
+def debate_header(st):
+    return "토론 #%d「%s」 — %s\n참가자(동등): %s / 지금 정리 담당: %s (수정 차수마다 돌아감)" % (
+        st["id"], st["title"], PHASE_LABEL.get(st["phase"], st["phase"]), ", ".join(st["agents"]), st["drafter"])
+
+
+def file_list(paths):
+    return "\n".join("- %s" % p for p in paths) if paths else "- (없음)"
+
+
+def notes_block(notes):
+    if not notes:
+        return ""
+    return "\n사용자가 토론 중에 보낸 말(최우선으로 반영):\n" + "\n".join("- " + n.replace("\n", " ") for n in notes) + "\n"
+
+
+def stage_files(d, st, stage, exclude=None):
+    got = st.get("posts", {}).get(stage, {})
+    return [post_path(d, st, stage, a) for a in st["agents"] if a in got and a != exclude]
+
+
+def announce(d, st, notes=None):
+    """지금 단계의 안내를 참가자들에게 보낸다."""
+    cmd = short_cmd()
+    head = debate_header(st)
+    rules = debate_rules(st, cmd)
+    nb = notes_block(notes or [])
+    ph = st["phase"]
+    if ph == "opinion":
+        for a in st["agents"]:
+            mod_send(d, a, st, (
+                "%s\n\n1라운드(독립 의견): 다른 참가자의 의견은 아직 보지 않는다(log 로 찾아보지 않는다). "
+                "아래 주제 설명과 자료만 보고 네 의견을 낸다. 형식: 결론 한 줄 → 근거 → 제안 → 위험·불확실성.\n\n"
+                "주제 설명:\n%s\n\n자료:\n%s\n%s%s") % (head, st.get("brief") or "(제목 참고)", file_list(st.get("files")), nb, rules))
+    elif ph == "critique":
+        for a in st["agents"]:
+            mod_send(d, a, st, (
+                "%s\n\n2라운드(상호 비판): 아래 다른 참가자들의 1라운드 의견을 읽고, 참가자마다 동의·반박·보완을 근거 수준과 함께 답한다. "
+                "남의 의견을 요약하지 말고 판단만 쓴다. 마지막에 바뀐 네 입장을 한 문단으로 쓴다.\n\n"
+                "다른 참가자 의견:\n%s\n%s%s") % (head, file_list(stage_files(d, st, "opinion", exclude=a)), nb, rules))
+    elif ph == "draft":
+        rev = st.get("revision", 0)
+        if rev == 0:
+            task = ("3라운드(합의안 작성): 너는 정리 담당이다. 모든 참가자의 1·2라운드 의견을 읽고 합의안을 쓴다. "
+                    "형식: `## 합의안`(확정할 결정 문장 목록) → `## 남은 이견`(누가, 무엇을, 근거) → `## 사용자에게 물을 것`. "
+                    "한쪽 편을 들지 말고, 근거 수준이 더 강한 쪽을 따른다.\n\n읽을 것:\n%s") % file_list(
+                stage_files(d, st, "opinion") + stage_files(d, st, "critique"))
+        else:
+            prev = "vote%d" % (rev - 1)
+            task = ("합의안 수정(%d/%d): 표결에서 수정 요청·반대가 나왔다. 아래 표결 내용을 반영해 합의안을 다시 제출한다. "
+                    "받아들이지 않은 요청은 `## 남은 이견`에 이유와 함께 남긴다.\n\n표결:\n%s\n\n직전 합의안:\n- %s") % (
+                rev, DEBATE_MAX_REVISIONS, file_list(stage_files(d, st, prev)), post_path(d, st, "draft%d" % (rev - 1), drafter_of(st, rev - 1)))
+        mod_send(d, st["drafter"], st, "%s\n\n%s\n%s%s" % (head, task, nb, rules))
+        for a in st["agents"]:
+            if a != st["drafter"]:
+                mod_send(d, a, st, "%s\n\n정리 담당 %s 가 합의안을 쓰는 중이다. 지금은 제출할 것이 없다. `%s wait --timeout 600` 으로 기다린다.%s" % (
+                    head, st["drafter"], cmd, nb))
+    elif ph == "vote":
+        draft = post_path(d, st, "draft%d" % st.get("revision", 0), st["drafter"])
+        for a in st["agents"]:
+            if a == st["drafter"]:
+                continue
+            mod_send(d, a, st, (
+                "%s\n\n합의안 표결: 아래 합의안을 읽고 `%s debate post --vote agree|revise|object \"이유\"` 로 표결한다. "
+                "agree = 이대로 확정해도 된다, revise = 고치면 동의(무엇을 어떻게), object = 반대(근거). "
+                "표현만 다르고 새 근거가 없으면 agree 다.\n\n합의안:\n- %s\n%s%s") % (head, cmd, draft, nb, rules))
+
+
+def ask_user(d, st, blocking):
+    qs = st.get("questions", [])
+    lines = ["토론 #%d「%s」 진행 중 질문입니다(%s 뒤)." % (st["id"], st["title"], PHASE_LABEL.get(st["phase"], ""))]
+    for q in qs:
+        lines.append("- %s: %s" % (q["from"], q["q"]))
+    if blocking:
+        lines.append("\n[막힘] 질문이 있어 토론을 멈췄습니다. UI에서 주제 #%s 로 답을 보내면 다음 단계가 시작됩니다." % st["topic"])
+    mod_send(d, HUMAN, st, "\n".join(lines))
+
+
+def finish_debate(d, st, reason):
+    st["phase"] = "done"
+    st["ended"] = time.time()
+    st["end_reason"] = reason
+    rev = st.get("revision", 0)
+    lines = ["# 토론 #%d 결론: %s" % (st["id"], st["title"]), "",
+             "- 끝난 이유: %s" % reason,
+             "- 참가자: %s" % ", ".join("%s(%s%s)" % (a, st.get("kinds", {}).get(a, "?"),
+                                                    (", " + st["models"][a]) if st.get("models", {}).get(a) else "")
+                                       for a in st["agents"]),
+             "- 정리 담당(차수별): %s" % ", ".join("%s차 %s" % (int(k) + 1, v) for k, v in sorted(st.get("drafters", {}).items())), ""]
+    final = None
+    for r in range(rev, -1, -1):
+        p = post_path(d, st, "draft%d" % r, drafter_of(st, r))
+        if os.path.exists(p):
+            final = p
+            break
+    if final:
+        with open(final, "r", encoding="utf-8") as f:
+            lines += ["## 최종 합의안 (%s)" % os.path.basename(final), "", f.read().strip(), ""]
+    votes = st.get("posts", {}).get("vote%d" % rev, {})
+    if votes:
+        lines += ["## 마지막 표결", ""]
+        for a, v in votes.items():
+            vb = ""
+            vp = post_path(d, st, "vote%d" % rev, a)
+            if os.path.exists(vp):
+                with open(vp, "r", encoding="utf-8") as f:
+                    vb = f.read().strip().replace("\n", " ")[:600]
+            lines.append("- %s: %s — %s" % (a, VOTES.get(v.get("vote"), v.get("vote")), vb))
+        lines.append("")
+    if st.get("questions"):
+        lines += ["## 사용자에게 물을 것 (토론 중 모은 것)", ""] + ["- %s: %s" % (q["from"], q["q"]) for q in st["questions"]] + [""]
+    lines += ["## 기록", "", "제출 파일: %s" % debate_dir(d, st["id"])]
+    out = os.path.join(debate_dir(d, st["id"]), "결론.md")
+    atomic_write(out, "\n".join(lines) + "\n")
+    st["conclusion"] = out
+    save_debate(d, st)
+    summary = "토론 #%d「%s」이 끝났습니다(%s).\n결론 파일: %s" % (st["id"], st["title"], reason, out)
+    if st.get("questions"):
+        summary += "\n\n사용자에게 물을 것:\n" + "\n".join("- %s: %s" % (q["from"], q["q"]) for q in st["questions"])
+    mod_send(d, HUMAN, st, summary[:MAX_BODY])
+    for a in st["agents"]:
+        mod_send(d, a, st, "토론 #%d「%s」이 끝났습니다. 더 제출하지 않습니다. 결론: %s" % (st["id"], st["title"], out))
+
+
+def advance(d, st):
+    """지금 단계의 제출이 모두 들어왔으면 다음 단계로 넘긴다. 상태를 저장하고 안내를 보낸다."""
+    if st["phase"] == "done" or pending_posters(st) or st.get("waiting_user"):
+        save_debate(d, st)
+        return
+    ph = st["phase"]
+    blocking = [q for q in st.get("questions", []) if q.get("stage") == stage_key(st) and q.get("blocking")]
+    if ph == "vote":
+        rev = st.get("revision", 0)
+        votes = st["posts"].get("vote%d" % rev, {})
+        if all(v.get("vote") == "agree" for v in votes.values()):
+            return finish_debate(d, st, "전원 동의")
+        if rev >= DEBATE_MAX_REVISIONS:
+            return finish_debate(d, st, "수정 %d회 뒤에도 전원 동의에 이르지 못함(이견 기록)" % rev)
+        nxt, nrev = "draft", rev + 1
+    else:
+        nxt, nrev = {"opinion": "critique", "critique": "draft", "draft": "vote"}[ph], st.get("revision", 0)
+    if st.get("waiting_user") is None and blocking:
+        st["waiting_user"] = True
+        st["next_phase"], st["next_revision"] = nxt, nrev
+        save_debate(d, st)
+        return ask_user(d, st, True)
+    notes = human_notes_since(d, st)
+    st["phase"], st["revision"] = nxt, nrev
+    set_drafter(st)
+    st.pop("next_revision", None)
+    st.pop("next_phase", None)
+    st.pop("waiting_user", None)
+    st["mark"] = max([m.get("id", 0) for m in read_messages(d)] + [0])
+    save_debate(d, st)
+    announce(d, st, notes)
+
+
+def cmd_debate_open(d, title, files=None, agents=None, drafter=None, brief=""):
+    if not os.path.isdir(d):
+        return EXIT_ERR, "초기화되지 않은 폴더입니다. 먼저 init 하세요."
+    if os.path.exists(paused_path(d)):
+        return EXIT_PAUSED, "일시정지 상태입니다. resume 뒤에 여세요."
+    title = sanitize(title or "").strip()[:120]
+    if not title:
+        return EXIT_ERR, "토론 제목이 필요합니다."
+    roster = load_roster(d)
+    names = [a for a in (agents or []) if a] or sorted(roster, key=lambda n: (roster[n].get("added", 0) if isinstance(roster[n], dict) else 0, n))
+    bad = [a for a in names if a not in roster]
+    if bad:
+        return EXIT_ERR, "등록되지 않은 에이전트: %s" % ", ".join(bad)
+    if len(names) < 2:
+        return EXIT_ERR, "참가자가 2명 이상 필요합니다."
+    if drafter and drafter not in names:
+        return EXIT_ERR, "정리 담당은 참가자 중 한 명이어야 합니다: %s" % drafter
+    root = os.path.realpath(project_root(d))
+    paths = []
+    for f in files or []:
+        p = os.path.realpath(f if os.path.isabs(f) else os.path.join(os.getcwd(), f))
+        if not os.path.exists(p):
+            return EXIT_ERR, "자료 파일이 없습니다: %s" % f
+        paths.append(p)
+    with locked(debates_dir(d)):
+        if active_debate(d):
+            return EXIT_ERR, "이미 진행 중인 토론이 있습니다(#%d). 먼저 끝내거나 debate close 하세요." % active_debate(d)["id"]
+        did = max([st["id"] for st in list_debates(d)] + [0]) + 1
+        order = names
+        st = {"id": did, "title": title, "topic": "debate-%d" % did, "brief": sanitize(brief or "").strip()[:MAX_BODY],
+              "files": paths, "agents": order, "drafter": drafter or order[(did - 1) % len(order)],
+              "kinds": {a: kind_of(d, a) for a in order}, "models": {a: agent_model(d, a) for a in order},
+              "phase": "opinion", "revision": 0, "posts": {}, "questions": [], "created": time.time(),
+              "first_drafter": drafter or order[(did - 1) % len(order)],
+              "drafters": {"0": drafter or order[(did - 1) % len(order)]},
+              "mark": max([m.get("id", 0) for m in read_messages(d)] + [0]), "root": root}
+        st["drafts_dir"] = os.path.join(debate_dir(d, did), "drafts")
+        os.makedirs(st["drafts_dir"], exist_ok=True)
+        save_debate(d, st)
+    mod_send(d, HUMAN, st, "토론 #%d「%s」을 열었습니다. 참가자: %s, 정리 담당: %s. UI에서 주제 #%s 로 보내면 다음 라운드에 반영됩니다." % (
+        did, title, ", ".join(order), st["drafter"], st["topic"]))
+    announce(d, st)
+    return EXIT_OK, ("토론 #%d 를 열었습니다. 참가자 창이 열려 있고 대기(wait) 중이어야 바로 시작합니다. "
+                     "Claude·agy 창이 쉬고 있으면 그 창에 '대기' 또는 아무 입력을 한 번 하세요.\n상태: %s debate status" % (did, short_cmd()))
+
+
+def cmd_debate_post(d, agent, body, vote=None):
+    st = debate_of_agent(d, agent)
+    if not st:
+        return EXIT_ERR, "참가 중인 진행 토론이 없습니다."
+    if os.path.exists(paused_path(d)):
+        return EXIT_PAUSED, "일시정지 상태입니다. 사용자가 resume 해야 제출할 수 있습니다."
+    body = sanitize(body or "").strip()
+    if not body:
+        return EXIT_ERR, "내용이 비어 있습니다."
+    if len(body) > DEBATE_POST_MAX:
+        return EXIT_ERR, "제출이 너무 깁니다(%d자 초과). 줄여서 다시 내세요." % DEBATE_POST_MAX
+    with locked(debates_dir(d)):
+        st = load_debate(d, st["id"])
+        if not st or st["phase"] == "done":
+            return EXIT_ERR, "토론이 이미 끝났습니다."
+        if st.get("waiting_user"):
+            return EXIT_ERR, "사용자 답을 기다리는 중입니다. `wait` 로 기다리세요."
+        if agent not in expected_posters(st):
+            who = ", ".join(expected_posters(st)) or "없음"
+            return EXIT_ERR, "지금(%s)은 제출할 차례가 아닙니다. 지금 제출할 참가자: %s. `wait` 로 다음 안내를 기다리세요." % (
+                PHASE_LABEL.get(st["phase"]), who)
+        if st["phase"] == "vote":
+            if vote not in VOTES:
+                return EXIT_ERR, "표결은 --vote agree|revise|object 가 필요합니다."
+        elif vote:
+            return EXIT_ERR, "지금은 표결 단계가 아닙니다. --vote 없이 제출하세요."
+        key = stage_key(st)
+        os.makedirs(os.path.dirname(pending_post_path(d, st, key, agent)), exist_ok=True)
+        atomic_write(pending_post_path(d, st, key, agent), body + "\n")
+        replaced = agent in st.setdefault("posts", {}).setdefault(key, {})
+        st["posts"][key][agent] = {"t": time.time(), "chars": len(body), **({"vote": vote} if vote else {})}
+        st["questions"] = [q for q in st.get("questions", []) if not (q["stage"] == key and q["from"] == agent)]
+        for q in extract_questions(body):
+            st["questions"].append({"from": agent, "stage": key, "q": q[:500], "blocking": q.startswith("[막힘]")})
+        with locked(d):
+            msgs = read_messages(d)
+            label = PHASE_LABEL.get(st["phase"]) + (" · %s" % VOTES[vote] if vote else "")
+            append_record(d, {"id": next_id(msgs), "t": time.time(),
+                              "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                              "from": agent, "to": HUMAN, "topic": st["topic"], "type": "msg",
+                              "body": ("[%s] " % label) + body[:MAX_BODY], "debate": st["id"]})
+        left = pending_posters(st)
+        if not left:
+            publish_stage(d, st, key)
+        advance(d, st)
+        st2 = load_debate(d, st["id"]) or st
+    if left:
+        return EXIT_OK, "%s 했습니다(%s). 아직 기다리는 참가자: %s. `%s wait --timeout 600` 을 백그라운드로 실행해 기다리세요." % (
+            "다시 제출" if replaced else "제출", PHASE_LABEL.get(st["phase"]), ", ".join(left), short_cmd())
+    if st2.get("phase") == "done":
+        return EXIT_OK, "제출했습니다. 토론이 끝났습니다: %s" % st2.get("conclusion", "")
+    if st2.get("waiting_user"):
+        return EXIT_OK, "제출했습니다. 사용자 답을 기다리는 중입니다. `wait` 로 기다리세요."
+    return EXIT_OK, "제출했습니다. 다음 단계(%s)로 넘어갔습니다. 새 안내를 inbox 로 확인하세요." % PHASE_LABEL.get(st2["phase"])
+
+
+def debate_on_human(d, topic):
+    """사용자가 토론 주제로 메시지를 보냈을 때: 질문 때문에 멈춘 토론이면 다음 단계로 넘긴다."""
+    if not str(topic).startswith("debate-"):
+        return
+    try:
+        with locked(debates_dir(d)):
+            for st in list_debates(d):
+                if st.get("topic") == topic and st.get("phase") != "done" and st.get("waiting_user"):
+                    nxt = st.pop("next_phase", None)
+                    nrev = st.pop("next_revision", st.get("revision", 0))
+                    st["questions"] = [dict(q, blocking=False, answered=True) if q.get("blocking") else q
+                                       for q in st.get("questions", [])]
+                    if nxt:
+                        notes = human_notes_since(d, st)
+                        st["phase"], st["revision"] = nxt, nrev
+                        set_drafter(st)
+                        st["mark"] = max([m.get("id", 0) for m in read_messages(d)] + [0])
+                        st.pop("waiting_user", None)
+                        save_debate(d, st)
+                        announce(d, st, notes)
+    except Exception as e:  # noqa: BLE001
+        log_error(d, "토론 재개 오류: %r" % (e,))
+
+
+def debate_summary(st):
+    return {"id": st["id"], "title": st["title"], "topic": st["topic"], "phase": st["phase"],
+            "phase_label": PHASE_LABEL.get(st["phase"], st["phase"]), "revision": st.get("revision", 0),
+            "agents": st["agents"], "drafter": st["drafter"], "models": st.get("models", {}),
+            "pending": pending_posters(st) if st["phase"] != "done" else [],
+            "waiting_user": bool(st.get("waiting_user")), "questions": st.get("questions", []),
+            "conclusion": st.get("conclusion")}
+
+
+def cmd_debate_status(d, did=None):
+    sts = list_debates(d)
+    if did is not None:
+        sts = [s for s in sts if s["id"] == did]
+    if not sts:
+        return EXIT_OK, "토론이 없습니다. `%s debate open \"제목\" --file 자료` 로 여세요." % short_cmd()
+    st = sts[-1]
+    s = debate_summary(st)
+    lines = [debate_header(st)]
+    if s["phase"] == "done":
+        lines.append("끝: %s / 결론: %s" % (st.get("end_reason", ""), st.get("conclusion", "")))
+    else:
+        lines.append("기다리는 참가자: %s" % (", ".join(s["pending"]) or "없음"))
+        if s["waiting_user"]:
+            lines.append("사용자 답을 기다리는 중(주제 #%s 로 답하면 재개)" % st["topic"])
+    if s["questions"]:
+        lines.append("모인 질문:")
+        lines += ["- %s%s: %s" % (q["from"], " [막힘]" if q.get("blocking") else "", q["q"]) for q in s["questions"]]
+    lines.append("기록: %s" % debate_dir(d, st["id"]))
+    return EXIT_OK, "\n".join(lines)
+
+
+def cmd_debate_close(d, reason="사용자가 종료"):
+    with locked(debates_dir(d)):
+        st = active_debate(d)
+        if not st:
+            return EXIT_ERR, "진행 중인 토론이 없습니다."
+        finish_debate(d, st, reason)
+    return EXIT_OK, "토론 #%d 를 끝냈습니다. 결론: %s" % (st["id"], st.get("conclusion", ""))
 
 
 def build_parser():
@@ -2642,6 +3234,27 @@ def build_parser():
     ad.add_argument("--dir", dest="folder", help="에이전트 폴더(프로젝트 안). 기본: 첫 에이전트는 프로젝트 폴더, 그 외 <이름> 폴더")
     ad.add_argument("--cmd", dest="rules_cmd", help="지침에 쓸 실행 명령(기본: 이 파일의 전체 경로)")
     ad.add_argument("--approval", action="store_true", help="승인 팝업을 UI에서도 허용/거부(claude, codex만. 기본 꺼짐)")
+    ad.add_argument("--model", help="창을 열 때 쓸 모델(예: claude-opus-5-5, gpt-6.2-sol, gemini-4-neon-high)")
+    mo = sub.add_parser("model", help="에이전트 모델 보기/바꾸기: model <이름> [모델|default]")
+    mo.add_argument("name")
+    mo.add_argument("model", nargs="?")
+    db = sub.add_parser("debate", help="토론장: debate open|post|status|close")
+    dbs = db.add_subparsers(dest="dcmd", required=True)
+    do = dbs.add_parser("open", help='토론 열기(사람 전용): debate open "제목" --file 자료 --agents a,b,c')
+    do.add_argument("title")
+    do.add_argument("--file", action="append", default=[], help="자료 파일(여러 번 가능)")
+    do.add_argument("--agents", help="참가자 이름, 쉼표로 구분(기본: 등록된 전원)")
+    do.add_argument("--drafter", help="정리 담당(기본: 토론 번호대로 돌아가며)")
+    do.add_argument("--brief", default="", help="주제 설명")
+    do.add_argument("--brief-file", help="주제 설명 파일")
+    dp = dbs.add_parser("post", help='이번 단계 제출(참가자): debate post "내용" [--vote agree|revise|object]')
+    dp.add_argument("words", nargs="*", metavar="내용")
+    dp.add_argument("--file", dest="post_file", help="내용 파일(길 때)")
+    dp.add_argument("--vote", choices=sorted(VOTES))
+    ds = dbs.add_parser("status", help="토론 상태")
+    ds.add_argument("--id", type=int)
+    dc = dbs.add_parser("close", help="토론을 지금 끝내고 결론 파일 쓰기(사람 전용)")
+    dc.add_argument("--reason", default="사용자가 종료")
     ap = sub.add_parser("approval", help="UI 승인 켜기/끄기: approval <이름> on|off (PermissionRequest 훅 추가/제거)")
     ap.add_argument("name")
     ap.add_argument("state", choices=["on", "off"])
@@ -2706,7 +3319,7 @@ def run(argv, stdin_text=None):
     if args.cmd == "me":
         return cmd_me(args.name)
     if args.cmd == "add":
-        return cmd_add(chat_dir(args.dir), args.name, args.kind, args.folder, args.rules_cmd, args.approval)
+        return cmd_add(chat_dir(args.dir), args.name, args.kind, args.folder, args.rules_cmd, args.approval, args.model)
     if args.cmd == "init":
         # init 은 상위 폴더의 것을 재사용하지 않고, 지정이 없으면 현재 폴더에 만든다.
         d = os.path.abspath(args.dir or os.environ.get("AGENTCHAT_DIR") or os.path.join(os.getcwd(), ".collab", "chat"))
@@ -2756,6 +3369,10 @@ def run(argv, stdin_text=None):
         return cmd_approval_hook(d, hook_agent, payload)
     if args.cmd == "approval":
         return cmd_approval(d, args.name, args.state == "on")
+    if args.cmd == "model":
+        return cmd_model(d, args.name, args.model)
+    if args.cmd == "debate":
+        return run_debate(d, args, stdin_text)
     if args.cmd == "open-all":
         ok, msg = launch_all(d, args.names)
         return (EXIT_OK if ok else EXIT_ERR), msg
@@ -2789,6 +3406,45 @@ def run(argv, stdin_text=None):
             return EXIT_ERR, HUMAN_ONLY_MSG
         return cmd_reset_topic(d, args.topic)
     return EXIT_ERR, "알 수 없는 명령"
+
+
+def read_inside(path):
+    p = os.path.realpath(path)
+    with open(p, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def run_debate(d, args, stdin_text=None):
+    if args.dcmd in ("open", "close") and not is_human_terminal() and not os.environ.get("AGENTCHAT_TEST_HUMAN"):
+        return EXIT_ERR, HUMAN_ONLY_MSG
+    if args.dcmd == "open":
+        brief = args.brief
+        if args.brief_file:
+            try:
+                brief = read_inside(args.brief_file)
+            except OSError as e:
+                return EXIT_ERR, "주제 설명 파일을 읽지 못했습니다: %s" % e
+        agents = [a.strip() for a in (args.agents or "").split(",") if a.strip()]
+        return cmd_debate_open(d, args.title, args.file, agents, args.drafter, brief)
+    if args.dcmd == "post":
+        agent = resolve_agent(None)
+        if not agent:
+            return EXIT_ERR, NO_AGENT_MSG
+        if args.post_file:
+            try:
+                body = read_inside(args.post_file)
+            except OSError as e:
+                return EXIT_ERR, "파일을 읽지 못했습니다: %s" % e
+        else:
+            body = " ".join(args.words)
+            if body == "-":
+                body = stdin_text if stdin_text is not None else read_stdin_text()
+        return cmd_debate_post(d, agent, body, args.vote)
+    if args.dcmd == "status":
+        return cmd_debate_status(d, args.id)
+    if args.dcmd == "close":
+        return cmd_debate_close(d, args.reason)
+    return EXIT_ERR, "알 수 없는 debate 명령"
 
 
 def main(argv=None):

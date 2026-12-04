@@ -89,6 +89,40 @@ Windows에서 `python`을 치면 Microsoft Store 안내가 뜨는 경우가 많�
     1) UI 승인 대상 축소(ask 범위 한정): 모든 도구 호출이 훅을 통과하므로 전체를 UI로 올리지 않고, 허용 규칙에 없는 위험 명령/도구만 선별하여 UI 대기 상태로 전환합니다.
     2) 30초 타임아웃 대응: UI 대기 최대 시간을 20~25초로 짧게 제한하거나, UI 승인이 지연될 경우 fail-closed 대신 안전하게 사용자 확인으로 넘길 수 있도록 설정 및 훅 구조를 설계해야 합니다.
 
+## 토론장 (`debate`)
+에이전트 여러 명이 같은 주제로 토론해 합의안 하나를 가져오게 합니다. 진행자는 LLM이 아니라 이 파일의 코드라서 진행 자체는 토큰을 쓰지 않습니다.
+
+### 모델 정하기
+- 추가할 때 `achat add op --kind claude --model claude-opus-5-5`, `achat add sol --kind codex --model gpt-6.2-sol`, `achat add neon --kind agy --model gemini-4-neon-high`. UI의 "+ 에이전트"에도 모델 칸이 있습니다(비우면 기본 모델).
+- 나중에 바꾸기: `achat model <이름> <모델>`, 되돌리기: `achat model <이름> default`. 창을 다시 열어야 적용됩니다.
+- "창 열기"와 "모두 한 창에 열기"가 Claude Code는 `--model`, Codex는 `-m`, agy는 `--model`을 붙여 띄웁니다. 모델 이름은 영문·숫자·`._:-`만 받습니다.
+
+### 진행
+1. 참가자 창을 모두 열고, Claude·agy 창에는 "대기"라고 입력해 `wait`이 백그라운드로 돌게 합니다(Codex는 진행자가 깨웁니다).
+2. 사람이 터미널에서 엽니다(에이전트는 열거나 끝낼 수 없음):
+   ```
+   achat debate open "주제" --file 자료1.md --file 자료2.md --brief "설명" [--agents op,sol,neon] [--drafter op]
+   ```
+3. 단계는 자동으로 넘어갑니다. 각 단계의 마지막 제출이 들어오는 순간 다음 안내가 갑니다.
+   - 1라운드 독립 의견 → 2라운드 상호 비판 → 3라운드 정리 담당의 합의안 → 나머지의 표결(`agree`/`revise`/`object`)
+   - 전원 `agree`면 끝, 아니면 수정(최대 2회). 수정 차수마다 정리 담당이 다음 참가자로 돌아갑니다.
+4. 끝나면 `.collab/chat/debates/<번호>/결론.md`(최종 합의안, 마지막 표결, 남은 이견, 사용자에게 물을 것)가 생기고 UI에 알림이 옵니다. 지금 끝내려면 `achat debate close`.
+- 상태: `achat debate status`, UI 사이드바의 "토론장" 칸.
+
+### 공평성
+- 모든 참가자가 같은 자료, 같은 안내문, 같은 길이 상한(권장 2,000자, 상한 6,000자)을 받습니다.
+- 한 단계의 제출은 모두가 낼 때까지 `.pending/`에 있고, 다른 참가자에게 보내지 않으며 `log`에도 나오지 않습니다. 단계가 끝나면 한꺼번에 공개됩니다. 사람은 UI에서 바로 봅니다.
+- 다수결이 아니라 근거로 정합니다. 안내문이 근거 수준([문서]/[실측]/[추측])을 붙이게 합니다.
+
+### 끼어들기와 질문
+- UI에서 주제 `debate-<번호>`로 보내면 다음 단계 안내에 "사용자가 보낸 말(최우선)"로 들어갑니다. UI의 "이 토론만 보기"를 누르면 주제가 맞춰집니다.
+- 참가자는 질문을 제출 끝 `## 사용자에게 물을 것` 아래에 씁니다. 진행자가 모아 결론에 넣고, `[막힘]`이 붙은 질문이 있으면 그 단계가 끝날 때 토론을 멈추고 한 번에 묻습니다. 그 주제로 답을 보내면 재개합니다.
+
+### 권한
+- 토론 중 참가자는 자료 읽기와 `debate post`·`wait`·`inbox`만 씁니다. 긴 원고는 토론 폴더의 `drafts/`에만 쓰고, 그 밖의 파일 수정·생성이나 다른 명령 실행은 하지 않고 동의 요청으로 남기도록 안내합니다(안내문 규칙이라 강제 장치는 아닙니다. 막아야 할 것은 각 CLI의 권한 설정으로 막으세요).
+- `moderator`는 진행자 전용 이름이라 에이전트가 쓸 수 없습니다.
+- 이 버전으로 올린 뒤에는 `achat refresh-rules`로 기존 에이전트의 지침과 Codex 허용 규칙(`debate` 추가)을 갱신하세요. agy는 `skill/agy-settings-snippet.json`의 새 규칙(`debate` 포함)으로 바꾸세요.
+
 ## 사용
 ```
 achat send codex "이 설계 비판해 줘" --topic 리뷰
@@ -103,7 +137,7 @@ achat status
 - 예전 문법(`send --from A --to B "내용"`, `inbox --agent X`)도 그대로 됩니다.
 
 ## 검증 상태
-- `python test_agentchat.py`: 152개(승인·대시보드 추가분 포함). Windows(Python 3.14)에서 실행했고, 상위 폴더에 `.agentchat-me`나 `.collab/chat`이 없는 깨끗한 위치에서는 모두 통과합니다(1개 건너뜀). 상위 폴더에 그런 파일이 있으면 이름·폴더 찾기 테스트 2개가 그것을 집어 실패할 수 있습니다. 이번 승인·대시보드 기능은 Linux/macOS에서 아직 실행해 보지 않았습니다.
+- `python test_agentchat.py`: 169개(토론장·모델 17개 추가분은 Linux에서만 실행). 이전 152개(승인·대시보드 추가분 포함)는 Windows(Python 3.14)에서 실행했고, 상위 폴더에 `.agentchat-me`나 `.collab/chat`이 없는 깨끗한 위치에서는 모두 통과합니다(1개 건너뜀). 상위 폴더에 그런 파일이 있으면 이름·폴더 찾기 테스트 2개가 그것을 집어 실패할 수 있습니다. 이번 승인·대시보드 기능은 Linux/macOS에서 아직 실행해 보지 않았습니다.
 - 승인·대시보드는 자동 테스트로만 확인했습니다. 실제 Claude Code·Codex 창에서 UI 허용/거부, 시간 초과 후 터미널 팝업, Windows Terminal 분할 열기는 사람 확인이 필요합니다.
 - 이전 버전에서 Windows 실기로 확인됨: 한글 경로 포함 `init`/`send`/`inbox`, Claude Code와 Codex의 `UserPromptSubmit` 훅 수신, Claude Code·`agy`의 백그라운드 `wait` 종료 시 자동 재시작과 답장, `codex queue`로 쉬는 Codex 창 깨우기.
 - Windows 실기 확인(3자 대화): Claude Code가 codex·gemini에게 보내고, codex는 `codex queue`로, gemini(agy)와 Claude는 백그라운드 `wait`로 깨어나 입력 없이 답장했습니다(codex 약 8초, gemini 약 26초). 읽음 위치가 어긋나는 유실 없음, `errors.log` 비어 있음, codex 세션 자동 등록 확인.
@@ -116,6 +150,7 @@ achat status
 - Windows 실기 확인(UI 승인): Claude Code 창에서 승인이 필요한 요청을 하자 UI 승인 패널에 카드가 떴습니다. 허용/거부 후 동작, 시간 초과 뒤 터미널 팝업, Codex 창, Windows Terminal 분할 열기는 아직 사람 확인 전입니다.
 
 ## 다음 할 일
+0. **토론장 실기 확인**: Windows에서 세 CLI(모델 지정)로 한 번 끝까지 돌려 보기. 특히 Claude·agy 창이 `wait`로 깨어나 다음 단계 안내를 받는지, 단계 전환 시점의 Codex 깨우기.
 1. **실기 확인 마저 하기**: UI 허용·거부 결과, 위험 명령 재확인, 120초 시간 초과 후 터미널 팝업과 늦은 클릭 거절, Codex 창 승인, "모두 한 창에 열기"(wt 분할).
 2. **테스트 격리**: 테스트 기본 틀(`Base`)이 임시 폴더를 cwd 로 쓰게 해서, 상위 폴더의 `.agentchat-me`·`.collab/chat` 때문에 `TestFindDir.test_none_when_absent`, `TestShortCLI.test_missing_name_or_recipient_is_error` 가 실패하지 않게 하기(지금은 깨끗한 위치에서만 전부 통과).
 3. **주제별 상한 다시 설계**(세 에이전트 합의): 기본 6 유지, 사람만 주제별 상한 변경(`achat topic-cap <주제> <n>`, UI "+6 연장" 버튼, 잠금 안에서 갱신), 기록은 `type:"cap"` 레코드로 이력 남김, 에이전트는 상한 직전에 `human` 에게 연장 요청, UI 에서 주제를 처음 보낼 때 짧게/보통/깊게 선택. 주제 이름을 바꿔 상한을 피하는 문제는 시간당 상한과 활동 표시로 보완하고 보안 장치라고 설명하지 않기(필요하면 최근 새 주제 수 제한 검토).
