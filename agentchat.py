@@ -1696,6 +1696,11 @@ async function copyText(s,b){
   try{await navigator.clipboard.writeText(s);b.textContent="복사됨"}catch(e){b.textContent="실패"}
   setTimeout(()=>{b.textContent="복사"},1500)}
 function replyTo(m){
+  if(m.from==="moderator"){
+    const db=S.deb,ags=((db&&db.agents)||[]).filter(a=>S.agents[a]);
+    if(!ags.length){note("진행자 메시지에는 직접 답장할 수 없습니다. 토론 참가자를 찾지 못했습니다.",true);return}
+    S.to.clear();ags.forEach(a=>S.to.add(a));saveTo();syncTo();
+    $("stopic").value=m.topic||(db&&db.topic)||"general";$("sbody").focus();return}
   if(!S.agents[m.from]){note(m.from+" 은(는) 지금 등록된 에이전트가 아닙니다.",true);return}
   S.to.clear();S.to.add(m.from);saveTo();syncTo();
   $("stopic").value=m.topic||"general";$("sbody").focus()}
@@ -1791,6 +1796,7 @@ function agentCard(name){
   return {root,dot,badge,apBadge,lab,acts}}
 function renderDebate(db){
   const sec=$("debatesec"),box=$("debatebox");
+  S.deb=db||null;
   if(!db){sec.hidden=true;return}
   sec.hidden=false;box.textContent="";
   box.append(el("div","msgline","#"+db.id+" "+db.title));
@@ -2728,6 +2734,7 @@ def cmd_model(d, name, model=None):
 MODERATOR = "moderator"            # 진행자 메시지의 발신자(CLI 에서는 못 쓴다)
 DEBATE_POST_MAX = 6000             # 제출 하나의 글자 상한
 DEBATE_POST_TARGET = 2000          # 권장 길이
+DEBATE_POST_MIN = 80               # 표결 외 제출의 최소 글자 수(명령줄 인자가 깨져 한 단어만 들어오는 사고 방지)
 DEBATE_MAX_REVISIONS = 2
 DEBATE_ID_RE = re.compile(r"^[0-9]{1,6}$")
 VOTES = {"agree": "동의", "revise": "수정 요청", "object": "반대"}
@@ -2853,6 +2860,31 @@ def extract_questions(body):
     return out
 
 
+def q_key(q):
+    """질문 비교 키: 말머리·공백·문장부호를 지우고 소문자로."""
+    t = re.sub(r"^\[막힘\]\s*", "", q or "")
+    return re.sub(r"[\s\W_]+", "", t).lower()
+
+
+def open_questions(st):
+    """아직 답을 못 받은 질문. 같은 질문은 한 번만(막힘 표시가 있으면 그쪽을 남긴다)."""
+    answered = {q_key(q["q"]) for q in st.get("questions", []) if q.get("answered")}
+    seen, out = {}, []
+    for q in st.get("questions", []):
+        if q.get("answered"):
+            continue
+        k = q_key(q["q"])
+        if not k or k in answered:
+            continue
+        if k in seen:
+            if q.get("blocking") and not out[seen[k]].get("blocking"):
+                out[seen[k]] = q
+            continue
+        seen[k] = len(out)
+        out.append(q)
+    return out
+
+
 def mod_send(d, to, st, body):
     """진행자 메시지. 상한을 세지 않고, 받는 쪽이 Codex 면 깨운다."""
     if not NAME_RE.match(to or ""):
@@ -2964,7 +2996,7 @@ def announce(d, st, notes=None):
 
 
 def ask_user(d, st, blocking):
-    qs = st.get("questions", [])
+    qs = open_questions(st)
     lines = ["토론 #%d「%s」 진행 중 질문입니다(%s 뒤)." % (st["id"], st["title"], PHASE_LABEL.get(st["phase"], ""))]
     for q in qs:
         lines.append("- %s: %s" % (q["from"], q["q"]))
@@ -3004,16 +3036,17 @@ def finish_debate(d, st, reason):
                     vb = f.read().strip().replace("\n", " ")[:600]
             lines.append("- %s: %s — %s" % (a, VOTES.get(v.get("vote"), v.get("vote")), vb))
         lines.append("")
-    if st.get("questions"):
-        lines += ["## 사용자에게 물을 것 (토론 중 모은 것)", ""] + ["- %s: %s" % (q["from"], q["q"]) for q in st["questions"]] + [""]
+    oq = open_questions(st)
+    if oq:
+        lines += ["## 사용자에게 물을 것 (아직 답을 못 받은 것)", ""] + ["- %s: %s" % (q["from"], q["q"]) for q in oq] + [""]
     lines += ["## 기록", "", "제출 파일: %s" % debate_dir(d, st["id"])]
     out = os.path.join(debate_dir(d, st["id"]), "결론.md")
     atomic_write(out, "\n".join(lines) + "\n")
     st["conclusion"] = out
     save_debate(d, st)
     summary = "토론 #%d「%s」이 끝났습니다(%s).\n결론 파일: %s" % (st["id"], st["title"], reason, out)
-    if st.get("questions"):
-        summary += "\n\n사용자에게 물을 것:\n" + "\n".join("- %s: %s" % (q["from"], q["q"]) for q in st["questions"])
+    if oq:
+        summary += "\n\n사용자에게 물을 것(아직 답을 못 받은 것):\n" + "\n".join("- %s: %s" % (q["from"], q["q"]) for q in oq)
     mod_send(d, HUMAN, st, summary[:MAX_BODY])
     for a in st["agents"]:
         mod_send(d, a, st, "토론 #%d「%s」이 끝났습니다. 더 제출하지 않습니다. 결론: %s" % (st["id"], st["title"], out))
@@ -3109,6 +3142,11 @@ def cmd_debate_post(d, agent, body, vote=None):
         return EXIT_ERR, "내용이 비어 있습니다."
     if len(body) > DEBATE_POST_MAX:
         return EXIT_ERR, "제출이 너무 깁니다(%d자 초과). 줄여서 다시 내세요." % DEBATE_POST_MAX
+    if not vote and len(body) < DEBATE_POST_MIN:
+        log_error(d, "토론 제출이 너무 짧아 거절(%s, %d자): %r" % (agent, len(body), body[:40]))
+        return EXIT_ERR, ("제출이 너무 짧습니다(%d자, 최소 %d자). 명령줄 인자가 중간에 잘렸을 수 있습니다. "
+                          "내용을 drafts 폴더의 파일로 쓰고 `%s debate post --file 그파일` 로 다시 내세요.") % (
+                              len(body), DEBATE_POST_MIN, short_cmd())
     with locked(debates_dir(d)):
         st = load_debate(d, st["id"])
         if not st or st["phase"] == "done":
@@ -3129,8 +3167,11 @@ def cmd_debate_post(d, agent, body, vote=None):
         atomic_write(pending_post_path(d, st, key, agent), body + "\n")
         replaced = agent in st.setdefault("posts", {}).setdefault(key, {})
         st["posts"][key][agent] = {"t": time.time(), "chars": len(body), **({"vote": vote} if vote else {})}
-        st["questions"] = [q for q in st.get("questions", []) if not (q["stage"] == key and q["from"] == agent)]
+        st["questions"] = [q for q in st.get("questions", []) if q.get("answered") or not (q["stage"] == key and q["from"] == agent)]
+        done_keys = {q_key(q["q"]) for q in st["questions"] if q.get("answered")}
         for q in extract_questions(body):
+            if q_key(q) in done_keys:
+                continue
             st["questions"].append({"from": agent, "stage": key, "q": q[:500], "blocking": q.startswith("[막힘]")})
         with locked(d):
             msgs = read_messages(d)
@@ -3164,8 +3205,7 @@ def debate_on_human(d, topic):
                 if st.get("topic") == topic and st.get("phase") != "done" and st.get("waiting_user"):
                     nxt = st.pop("next_phase", None)
                     nrev = st.pop("next_revision", st.get("revision", 0))
-                    st["questions"] = [dict(q, blocking=False, answered=True) if q.get("blocking") else q
-                                       for q in st.get("questions", [])]
+                    st["questions"] = [dict(q, blocking=False, answered=True) for q in st.get("questions", [])]
                     if nxt:
                         notes = human_notes_since(d, st)
                         st["phase"], st["revision"] = nxt, nrev

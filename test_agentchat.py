@@ -1689,6 +1689,9 @@ class TestDebate(Base):
     def setUp(self):
         super().setUp()
         os.environ["AGENTCHAT_NO_WAKE"] = "1"
+        old_min = ac.DEBATE_POST_MIN
+        ac.DEBATE_POST_MIN = 1
+        self.addCleanup(setattr, ac, "DEBATE_POST_MIN", old_min)
         for n, k, m in (("cl", "claude", "claude-opus-5-5"), ("gp", "codex", "gpt-6.2-sol"), ("ge", "agy", "gemini-4-neon-high")):
             self.assertEqual(ac.cmd_add(self.d, n, k, None, "achat", model=m)[0], ac.EXIT_OK)
             time.sleep(0.01)
@@ -1824,6 +1827,43 @@ class TestDebate(Base):
         out = self.inbox("ge")
         self.assertIn("예산은 0원", out)
         self.assertEqual(out.count("- 예산은 0원"), 1)
+
+    def test_answered_questions_do_not_come_back(self):
+        st = self.open()
+        self.post("cl", "의견\n## 사용자에게 물을 것\n- [막힘] 예산은?\n- 참고로 궁금한 것")
+        self.post("gp", "의견\n## 사용자에게 물을 것\n- 예산은?\n- 참고로  궁금한 것!")
+        self.post("ge", "의견")
+        human = [m for m in ac.read_messages(self.d) if m.get("to") == "human" and m.get("moderator")]
+        self.assertEqual(human[-1]["body"].count("예산은?"), 1)
+        self.assertEqual(human[-1]["body"].count("참고로"), 1)
+        for n in self.A:
+            ac.cmd_send(self.d, "human", n, st["topic"], "예산 0원, 나머지는 알아서", human=True)
+        for n in self.A:
+            self.post(n, "비판\n## 사용자에게 물을 것\n- 예산은?\n- 새로운 질문")
+        st = ac.active_debate(self.d)
+        qs = [q["q"] for q in ac.open_questions(st)]
+        self.assertEqual(qs, ["새로운 질문"])
+        ac.cmd_debate_close(self.d, "시험")
+        st = ac.load_debate(self.d, st["id"])
+        text = open(st["conclusion"], encoding="utf-8").read()
+        self.assertIn("새로운 질문", text)
+        self.assertNotIn("예산은?", text.split("## 사용자에게 물을 것")[-1])
+
+    def test_too_short_post_is_rejected_with_hint(self):
+        ac.DEBATE_POST_MIN = 80
+        self.open()
+        code, out = self.post("cl", "op", ok=False)
+        self.assertEqual(code, ac.EXIT_ERR)
+        self.assertIn("--file", out)
+        self.assertEqual(ac.active_debate(self.d)["posts"].get("opinion", {}), {})
+        self.assertEqual(self.post("cl", "가" * 80)[0], ac.EXIT_OK)
+
+    def test_short_vote_reason_is_allowed(self):
+        st = self.run_to_vote()
+        self.post(st["drafter"], "합의안 " + "가" * 90)
+        ac.DEBATE_POST_MIN = 80
+        voter = [n for n in self.A if n != st["drafter"]][0]
+        self.assertEqual(self.post(voter, "ok", vote="agree")[0], ac.EXIT_OK)
 
     def test_human_note_reaches_next_round(self):
         st = self.open()
