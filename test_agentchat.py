@@ -33,7 +33,8 @@ def write_text(path, text):
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.d = os.path.join(self.tmp.name, "chat")
+        # project_root(d) 는 두 단계 위 폴더다. 임시 폴더 바로 아래에 두면 add 가 시스템 임시 폴더에 파일을 남긴다
+        self.d = os.path.join(self.tmp.name, "base", ".collab", "chat")
         ac.cmd_init(self.d)
         self.clean_env()
 
@@ -50,6 +51,14 @@ class Base(unittest.TestCase):
 
     def send(self, s, t, body="hi", topic="t1"):
         return ac.cmd_send(self.d, s, t, topic, body)
+
+
+class TestIsolation(Base):
+    def test_project_root_stays_inside_temp_folder(self):
+        root = os.path.realpath(ac.project_root(self.d))
+        tmp = os.path.realpath(self.tmp.name)
+        self.assertEqual(os.path.commonpath([root, tmp]), tmp)
+        self.assertNotEqual(root, os.path.dirname(tmp))
 
 
 class TestSendInbox(Base):
@@ -711,7 +720,7 @@ class TestUI(Base):
         ac.pick_folder = lambda: (os.path.join(self.tmp.name, "picked"), "")
         self.srv = ac.make_ui_server(0)
         self.port = self.srv.server_address[1]
-        self.th = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.th = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.th.start()
 
     def tearDown(self):
@@ -976,7 +985,7 @@ class TestUI(Base):
 
     def test_cmd_ui_exits_by_itself_when_page_is_gone(self):
         t0 = time.time()
-        code, _ = ac.cmd_ui(self.d, 0, True, False, idle_exit=1.5)
+        code, _ = ac.cmd_ui(self.d, 0, True, False, idle_exit=0.1)
         self.assertEqual(code, ac.EXIT_OK)
         self.assertLess(time.time() - t0, 8)
 
@@ -1845,7 +1854,7 @@ class TestDebate(Base):
         self.assertEqual(qs, ["새로운 질문"])
         ac.cmd_debate_close(self.d, "시험")
         st = ac.load_debate(self.d, st["id"])
-        text = open(st["conclusion"], encoding="utf-8").read()
+        text = read_text(st["conclusion"])
         self.assertIn("새로운 질문", text)
         self.assertNotIn("예산은?", text.split("## 사용자에게 물을 것")[-1])
 
@@ -1858,7 +1867,7 @@ class TestDebate(Base):
             if n != dr:
                 self.post(n, "좋음\n## 사용자에게 물을 것\n- 다른 말로 쓴 같은 질문", vote="agree")
         st = ac.load_debate(self.d, st["id"])
-        text = open(st["conclusion"], encoding="utf-8").read()
+        text = read_text(st["conclusion"])
         head = text.split("## 사용자에게 물을 것 (최종 합의안에서 정리)")[1].split("<details>")[0]
         self.assertIn("정리된 질문 하나", head)
         self.assertNotIn("다른 말로 쓴 같은 질문", head)
@@ -1875,7 +1884,7 @@ class TestDebate(Base):
             if n != dr:
                 self.post(n, "좋음\n## 사용자에게 물을 것\n- 남은 질문", vote="agree")
         st = ac.load_debate(self.d, ac.list_debates(self.d)[-1]["id"])
-        text = open(st["conclusion"], encoding="utf-8").read()
+        text = read_text(st["conclusion"])
         self.assertIn("아직 답을 못 받은 것", text)
         self.assertIn("남은 질문", text)
 
