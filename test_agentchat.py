@@ -1683,6 +1683,33 @@ class TestModel(Base):
         self.assertEqual(args[-4:], ["/k", "claude", "--model", "claude-opus-5-5"])
 
 
+class TestSandboxWriteError(Base):
+    """실사용 재현(2026-12-04~05): Codex 샌드박스가 상위 폴더의 .lock 열기를 막아 트레이스백만 나왔다."""
+
+    def run_main(self, *argv):
+        from unittest import mock
+        real_open, out = open, []
+
+        def denied(path, *a, **k):
+            if str(path).endswith(".lock"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(ac, "open", denied, create=True), mock.patch.object(ac.time, "sleep"), \
+                mock.patch.object(ac, "emit", out.append):
+            code = ac.main(["--dir", self.d, *argv])
+        return code, "".join(out)
+
+    def test_send_and_inbox_explain_instead_of_traceback(self):
+        for argv in (("send", "--from", "claude", "--to", "codex", "x"), ("inbox", "--agent", "codex")):
+            with self.subTest(argv=argv):
+                code, out = self.run_main(*argv)
+                self.assertEqual(code, ac.EXIT_ERR)
+                self.assertIn(".lock", out)
+                self.assertIn("refresh-rules", out)
+        self.assertEqual(ac.read_messages(self.d), [])
+
+
 class TestDebate(Base):
     A = ["cl", "gp", "ge"]
 

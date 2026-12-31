@@ -3499,8 +3499,17 @@ def run_debate(d, args, stdin_text=None):
     return EXIT_ERR, "알 수 없는 debate 명령"
 
 
+NO_WRITE_MSG = ("대화 폴더에 쓸 수 없습니다: %s\n"
+                "이 명령은 처리되지 않았습니다. 에이전트 샌드박스가 작업 폴더 밖(상위 폴더의 .collab)에 쓰는 것을 막았을 때 주로 생깁니다. "
+                "우회하지 말고, 이 명령을 샌드박스 밖에서 실행하도록 승인을 요청하거나 사용자에게 알리세요. "
+                "Codex 에서 반복되면 사용자가 `%s refresh-rules` 로 승인 규칙을 갱신한 뒤 창을 다시 시작하면 됩니다.")
+
+
 def main(argv=None):
-    code, out = run(sys.argv[1:] if argv is None else argv)
+    try:
+        code, out = run(sys.argv[1:] if argv is None else argv)
+    except PermissionError as e:
+        code, out = EXIT_ERR, NO_WRITE_MSG % (e.filename or e, short_cmd())
     if out:
         emit(out if out.endswith("\n") else out + "\n")
     return code
